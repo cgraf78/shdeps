@@ -762,42 +762,75 @@ fn verbose_repo_detail(
 fn secure_managed_clone_permissions(install_dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let mut pending = vec![install_dir.to_path_buf()];
-        while let Some(path) = pending.pop() {
-            let metadata = fs::symlink_metadata(&path)?;
-            let file_type = metadata.file_type();
-            if file_type.is_symlink() {
-                continue;
-            }
+        // The clone root itself must exist; only entries below it may vanish.
+        fs::symlink_metadata(install_dir)?;
+        secure_clone_tree(vec![install_dir.to_path_buf()])?;
+    }
 
-            // Repo installs are often consumed directly by shells, not only
-            // through shdeps' generated completion symlinks. Zsh's compaudit
-            // rejects group/other-writable fpath directories and completion
-            // files, so a permissive umask can turn an otherwise valid managed
-            // clone into an interactive-shell prompt on every startup. Strip
-            // only write bits from shdeps-owned managed clone paths; the
-            // local-dev-clone path intentionally does not call this helper, so
-            // real checkouts under `SHDEPS_GIT_DEV_DIR` keep user-selected
-            // collaboration modes.
-            if file_type.is_dir() || file_type.is_file() {
-                let mode = metadata.permissions().mode();
-                let secure_mode = mode & !0o022;
-                if secure_mode != mode {
-                    fs::set_permissions(&path, fs::Permissions::from_mode(secure_mode))?;
-                }
-            }
+    Ok(())
+}
 
-            if file_type.is_dir() {
-                for entry in fs::read_dir(&path)? {
-                    let entry = entry?;
-                    if !entry.file_type()?.is_symlink() {
-                        pending.push(entry.path());
-                    }
-                }
-            }
+/// Visits queued clone entries depth-first until none remain.
+#[cfg(unix)]
+fn secure_clone_tree(mut pending: Vec<PathBuf>) -> std::io::Result<()> {
+    while let Some(path) = pending.pop() {
+        match secure_clone_entry(&path, &mut pending) {
+            // Git keeps writing the clone after the command Shdeps ran
+            // returns: since 2.47 `fetch`, `merge`, and friends start a
+            // detached `git maintenance run --auto`, which takes and drops
+            // `.git/objects/maintenance.lock` and may repack or prune loose
+            // objects while this walk is between listing a directory and
+            // visiting its entries. An entry that is gone needs no permission
+            // repair, so it must not fail the update (it surfaced as a bare
+            // "No such file or directory" item failure in parallel cron
+            // updates).
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+    }
+    Ok(())
+}
+
+/// Strips group/other write bits from one clone entry and queues its
+/// non-symlink children.
+///
+/// Repo installs are often consumed directly by shells, not only through
+/// shdeps' generated completion symlinks. Zsh's compaudit rejects
+/// group/other-writable fpath directories and completion files, so a
+/// permissive umask can turn an otherwise valid managed clone into an
+/// interactive-shell prompt on every startup. Only write bits are stripped,
+/// and only from shdeps-owned managed clone paths; the local-dev-clone path
+/// intentionally does not call this, so real checkouts under
+/// `SHDEPS_GIT_DEV_DIR` keep user-selected collaboration modes.
+#[cfg(unix)]
+fn secure_clone_entry(path: &Path, pending: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Ok(());
+    }
+
+    if file_type.is_dir() || file_type.is_file() {
+        let mode = metadata.permissions().mode();
+        let secure_mode = mode & !0o022;
+        if secure_mode != mode {
+            fs::set_permissions(path, fs::Permissions::from_mode(secure_mode))?;
         }
     }
 
+    if file_type.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            match entry.file_type() {
+                Ok(child_type) if child_type.is_symlink() => {}
+                Ok(_) => pending.push(entry.path()),
+                // A child removed after the listing is skipped like any
+                // other vanished entry, without abandoning its siblings.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2016,7 +2049,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        GitConfigEnv, install_existing, push_url_sync_redundant_with_configs,
+        GitConfigEnv, install_existing, push_url_sync_redundant_with_configs, secure_clone_tree,
         secure_managed_clone_permissions, sync_ssh_push_url, sync_ssh_push_url_with_configs,
         upstream_branch_gone,
     };
@@ -2509,6 +2542,46 @@ mod tests {
             fs::read_link(nested.join("link")).unwrap(),
             PathBuf::from("data.txt")
         );
+    }
+
+    /// Git's detached auto-maintenance can delete an entry (for example
+    /// `.git/objects/maintenance.lock`) after the walk listed it. Visiting
+    /// that queued path must be a no-op, not an update failure.
+    #[cfg(unix)]
+    #[test]
+    fn secure_clone_tree_skips_entry_vanished_after_listing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new("perms-vanished");
+        let install_dir = fixture.install_dir("tool");
+        let objects = install_dir.join(".git/objects");
+        fs::create_dir_all(&objects).unwrap();
+        let loose = objects.join("loose");
+        fs::write(&loose, "data").unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o666)).unwrap();
+        // Queued as if listed, then removed by git before the walk visits it.
+        // It is popped first, so the walk must carry on to the real entries.
+        let vanished = objects.join("maintenance.lock");
+
+        secure_clone_tree(vec![install_dir.clone(), vanished]).unwrap();
+
+        assert_eq!(
+            fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    /// Losing the clone root itself is not a benign race: the update has
+    /// nothing left to secure, so the error still surfaces.
+    #[cfg(unix)]
+    #[test]
+    fn secure_clone_permissions_missing_root_is_an_error() {
+        let fixture = Fixture::new("perms-missing-root");
+        let install_dir = fixture.install_dir("tool");
+        let _ = fs::remove_dir_all(&install_dir);
+
+        let error = secure_managed_clone_permissions(&install_dir).unwrap_err();
+        assert!(error.to_string().contains("No such file"), "{error}");
     }
 
     #[test]
