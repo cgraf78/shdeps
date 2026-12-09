@@ -340,13 +340,16 @@ EOF
   ) || return 1
 
   # GNU coreutils and macOS expose different checksum commands. Prefer
-  # `sha256sum` when present, but keep archive creation native on macOS runners
-  # so releases do not depend on Homebrew bootstrap state.
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$dist_dir" && sha256sum "$asset") >"${dist_dir}/${asset}.sha256"
-  else
-    (cd "$dist_dir" && shasum -a 256 "$asset") >"${dist_dir}/${asset}.sha256"
-  fi
+  # `sha256sum` when present, but keep archive creation native on macOS runners.
+  # Disable CDPATH so cd cannot redirect the lookup or print into the sidecar.
+  (
+    CDPATH='' cd -- "$dist_dir" || exit 1
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum "$asset"
+    else
+      shasum -a 256 "$asset"
+    fi
+  ) >"${dist_dir}/${asset}.sha256" || return 1
 
   printf '%s\n' "${dist_dir}/${asset}"
 }
