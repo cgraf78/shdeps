@@ -169,6 +169,17 @@ _assert_not_contains "test workflow: inherits the shared Clippy contract" \
   "clippy-command:" "$_test_workflow"
 _assert_not_contains "test workflow: inherits the shared rustdoc contract" \
   "doc-command:" "$_test_workflow"
+_fish_completion_job=$(awk '
+  /^  fish-completions:/ { in_job = 1; next }
+  in_job && /^  [[:alnum:]_-]+:/ { exit }
+  in_job { print }
+' <<<"$_test_workflow")
+_assert_contains "test workflow: installs Fish for completion syntax" \
+  'apt-get install -y --no-install-recommends fish' "$_fish_completion_job"
+_assert_contains "test workflow: fails if Fish syntax would skip" \
+  'SHDEPS_TEST_REQUIRE_FISH: "1"' "$_fish_completion_job"
+_assert_contains "test workflow: runs the existing completion suite with Fish" \
+  'run: tests/shell/completion-test' "$_fish_completion_job"
 _cargo_msrv=$(sed -n 's/^rust-version = "\([^"]*\)"$/\1/p' \
   "$SHDEPS_DIR/Cargo.toml")
 _assert_match "Cargo manifest: declares a parseable MSRV" \

@@ -64,6 +64,9 @@ tests/shell/helpers-test && tests/shell/install-sh-test &&
   without `zsh`. CI's `base` shell profile has no `lua` on any platform and no
   `zsh` on the Ubuntu, Debian, or Arch legs, so green CI does not cover them.
   Run them locally after touching `lua/`, `completions/`, or `examples/`.
+- The Ubuntu Fish job runs
+  `SHDEPS_TEST_REQUIRE_FISH=1 tests/shell/completion-test` to require the Fish
+  parser. The syntax case skips in other lanes when Fish is unavailable.
 - `scripts/smoke-install-bash32.sh` meets stock Bash 3.2 only in CI's macOS
   `bash32` job; `/bin/bash` on Linux is Bash 5.
 - The shared Rust gate also runs `cargo fmt --check`,
