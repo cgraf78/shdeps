@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC1090,SC1091
+# shellcheck disable=SC1090,SC1091,SC2311
 # End-to-end shell coverage for install.sh and bootstrap behavior. The Rust
 # suite owns shdeps behavior; this file protects the still-shell installer.
 # Runtime-selected installer copies are the behavior under test, so ShellCheck
 # cannot resolve every sourced path statically.
+# SC2311: scratch allocations check the returned status, and path assertions
+# deliberately capture helper output for comparison.
 
 set -uo pipefail
 
@@ -65,8 +67,10 @@ SH
 
 _platform_label() {
   local os arch android=0
-  os=$(uname -s | tr '[:upper:]' '[:lower:]')
-  arch=$(uname -m | tr '[:upper:]' '[:lower:]')
+  os=$(uname -s) || return 1
+  arch=$(uname -m) || return 1
+  os=$(tr '[:upper:]' '[:lower:]' <<<"$os") || return 1
+  arch=$(tr '[:upper:]' '[:lower:]' <<<"$arch") || return 1
   if [[ -n "${ANDROID_ROOT:-}" || -n "${TERMUX_VERSION:-}" || "$(uname -o 2>/dev/null)" == "Android" ]]; then
     android=1
   fi
@@ -247,9 +251,9 @@ _source_repo="$SHDEPS_DIR"
 # Container runners can mount the source checkout under another UID. Trust
 # only this fixture's source in the private Git config used by its clones.
 git config --global --add safe.directory "$_source_repo" || exit 1
-_lua_api_link=$(_tmpdir)/lib/shdeps
+_lua_api_link=$(_tmpdir)/lib/shdeps || exit 1
 export SHDEPS_LUA_DIR="$_lua_api_link"
-_build_bin=$(_mock_bin)
+_build_bin=$(_mock_bin) || exit 1
 _fake_shdeps="$_build_bin/shdeps-built"
 _source_abi=$(git -C "$_source_repo" show HEAD:shdeps.sh |
   sed -n 's/^[[:space:]]*abi:\([0-9][0-9]*\)).*/\1/p' |
@@ -257,9 +261,9 @@ _source_abi=$(git -C "$_source_repo" show HEAD:shdeps.sh |
 _write_fake_shdeps "$_fake_shdeps" "20990203-040506-abc12345" "$_source_abi"
 _write_fake_cargo_build "$_build_bin/cargo"
 
-_inst_dir=$(_tmpdir)/shdeps-fresh
-_inst_bin=$(_tmpdir)/bin
-_cargo_log=$(_tmpdir)/cargo.log
+_inst_dir=$(_tmpdir)/shdeps-fresh || exit 1
+_inst_bin=$(_tmpdir)/bin || exit 1
+_cargo_log=$(_tmpdir)/cargo.log || exit 1
 mkdir -p "$_inst_bin"
 PATH="$_build_bin:$PATH" \
   SHDEPS_TEST_FAKE_SHDEPS="$_fake_shdeps" \
@@ -293,7 +297,7 @@ _dirty_out=$(
 _assert_contains "install source: dirty checkout skips pull" "dirty" "$_dirty_out"
 git -C "$_inst_dir" checkout -- shdeps.sh >/dev/null 2>&1
 
-_nongit_dir=$(_tmpdir)/shdeps-nongit
+_nongit_dir=$(_tmpdir)/shdeps-nongit || exit 1
 mkdir -p "$_nongit_dir"
 printf '%s\n' "not a repo" >"$_nongit_dir/file"
 rc=0
@@ -319,13 +323,13 @@ if [[ -z "$_platform" ]]; then
   _pass "install release: unsupported host platform skipped"
 else
   _tag="20990101-020304-fedcba98"
-  _release_dir=$(_tmpdir)/release
-  _payload=$(_tmpdir)/release-payload
-  _release_bin_dir=$(_tmpdir)/release-bin
-  _release_inst=$(_tmpdir)/release-install
-  _release_script_dir=$(_tmpdir)/release-script
-  _release_fakebin=$(_mock_bin)
-  _release_log=$(_tmpdir)/curl.log
+  _release_dir=$(_tmpdir)/release || exit 1
+  _payload=$(_tmpdir)/release-payload || exit 1
+  _release_bin_dir=$(_tmpdir)/release-bin || exit 1
+  _release_inst=$(_tmpdir)/release-install || exit 1
+  _release_script_dir=$(_tmpdir)/release-script || exit 1
+  _release_fakebin=$(_mock_bin) || exit 1
+  _release_log=$(_tmpdir)/curl.log || exit 1
   mkdir -p "$_release_bin_dir" "$_release_script_dir"
   _release_fixture "$_release_dir" "$_payload" "$_tag" "$_platform"
   _write_fixture_curl "$_release_fakebin/curl"
@@ -364,7 +368,7 @@ else
     "Authorization: Bearer release-token" "$(cat "$_release_log")"
 
   _updated_tag="20990102-030405-22222222"
-  _updated_payload=$(_tmpdir)/release-update-payload
+  _updated_payload=$(_tmpdir)/release-update-payload || exit 1
   _release_fixture "$_release_dir" "$_updated_payload" "$_updated_tag" "$_platform"
   PATH="$_release_fakebin:$PATH" \
     SHDEPS_TEST_RELEASE_DIR="$_release_dir" \
@@ -377,11 +381,11 @@ else
 
   echo "=== install.sh Lua API activation transitions ==="
 
-  _dev_parent=$(_tmpdir)/dev
+  _dev_parent=$(_tmpdir)/dev || exit 1
   _dev_checkout="$_dev_parent/shdeps"
-  _dev_release_inst=$(_tmpdir)/dev-stale-release
-  _dev_bin=$(_tmpdir)/dev-bin
-  _dev_home=$(_tmpdir)/dev-home
+  _dev_release_inst=$(_tmpdir)/dev-stale-release || exit 1
+  _dev_bin=$(_tmpdir)/dev-bin || exit 1
+  _dev_home=$(_tmpdir)/dev-home || exit 1
   mkdir -p "$_dev_parent" "$_dev_release_inst" "$_dev_bin" "$_dev_home"
   git clone --quiet "$_source_repo" "$_dev_checkout"
   cp -R "$_updated_payload/." "$_dev_release_inst/"
@@ -400,8 +404,8 @@ else
   _assert_dir_missing "Lua API transition: stale release is removed after retarget" \
     "$_dev_release_inst"
 
-  _transition_release_inst=$(_tmpdir)/transition-release
-  _transition_release_bin=$(_tmpdir)/transition-release-bin
+  _transition_release_inst=$(_tmpdir)/transition-release || exit 1
+  _transition_release_bin=$(_tmpdir)/transition-release-bin || exit 1
   mkdir -p "$_transition_release_bin"
   PATH="$_release_fakebin:$PATH" \
     SHDEPS_TEST_RELEASE_DIR="$_release_dir" \
@@ -415,7 +419,7 @@ else
     "$(_physical_dir "$_transition_release_inst/lua")" \
     "$(readlink "$_lua_api_link")"
 
-  _bad_release_dir=$(_tmpdir)/bad-release
+  _bad_release_dir=$(_tmpdir)/bad-release || exit 1
   cp "$_release_dir/shdeps-${_updated_tag}-${_platform}.tar.gz" "$_bad_release_dir.tar.gz"
   mkdir -p "$_bad_release_dir"
   cp "$_bad_release_dir.tar.gz" \
@@ -423,8 +427,8 @@ else
   printf '%s\n' "bad  shdeps-${_updated_tag}-${_platform}.tar.gz" \
     >"$_bad_release_dir/shdeps-${_updated_tag}-${_platform}.tar.gz.sha256"
   cp "$_release_dir/latest.json" "$_bad_release_dir/latest.json"
-  _bad_inst=$(_tmpdir)/bad-install
-  _bad_bin=$(_tmpdir)/bad-bin
+  _bad_inst=$(_tmpdir)/bad-install || exit 1
+  _bad_bin=$(_tmpdir)/bad-bin || exit 1
   mkdir -p "$_bad_bin"
   rc=0
   PATH="$_release_fakebin:$PATH" \
@@ -437,8 +441,8 @@ else
   _assert_dir_missing "install release: checksum failure leaves no live dir" "$_bad_inst"
   _assert_not_exists "install release: checksum failure leaves no CLI link" "$_bad_bin/shdeps"
 
-  _migrate_inst=$(_tmpdir)/source-to-release
-  _migrate_bin=$(_tmpdir)/source-to-release-bin
+  _migrate_inst=$(_tmpdir)/source-to-release || exit 1
+  _migrate_bin=$(_tmpdir)/source-to-release-bin || exit 1
   mkdir -p "$_migrate_inst" "$_migrate_bin"
   git -C "$_migrate_inst" init >/dev/null 2>&1
   git -C "$_migrate_inst" config user.email "test@test.com"
@@ -465,8 +469,8 @@ else
     "shdeps $_updated_tag" "$("$_migrate_bin/shdeps" version)"
   _assert_no_backups "install release migration: backup cleaned" "$_migrate_inst"
 
-  _dirty_inst=$(_tmpdir)/dirty-source
-  _dirty_bin=$(_tmpdir)/dirty-source-bin
+  _dirty_inst=$(_tmpdir)/dirty-source || exit 1
+  _dirty_bin=$(_tmpdir)/dirty-source-bin || exit 1
   mkdir -p "$_dirty_inst" "$_dirty_bin"
   git -C "$_dirty_inst" init >/dev/null 2>&1
   git -C "$_dirty_inst" config user.email "test@test.com"
@@ -492,9 +496,9 @@ else
 
   unset -f shdeps_update 2>/dev/null
   unset SHDEPS_FORCE SHDEPS_BOOTSTRAP_FORCE
-  _bootstrap_state=$(_tmpdir)/bootstrap-current
-  _bootstrap_bin=$(_tmpdir)/bootstrap-bin
-  _bootstrap_markers=$(_tmpdir)/bootstrap-markers
+  _bootstrap_state=$(_tmpdir)/bootstrap-current || exit 1
+  _bootstrap_bin=$(_tmpdir)/bootstrap-bin || exit 1
+  _bootstrap_markers=$(_tmpdir)/bootstrap-markers || exit 1
   _bootstrap_home=$(_tmpdir) || exit 1
   mkdir -p "$_bootstrap_state" "$_bootstrap_bin"
   cp -R "$_updated_payload/." "$_bootstrap_state/"
@@ -514,9 +518,9 @@ else
     "$_bootstrap_markers/archive"
 
   unset -f shdeps_update 2>/dev/null
-  _bootstrap_stale=$(_tmpdir)/bootstrap-stale
-  _bootstrap_stale_bin=$(_tmpdir)/bootstrap-stale-bin
-  _bootstrap_stale_markers=$(_tmpdir)/bootstrap-stale-markers
+  _bootstrap_stale=$(_tmpdir)/bootstrap-stale || exit 1
+  _bootstrap_stale_bin=$(_tmpdir)/bootstrap-stale-bin || exit 1
+  _bootstrap_stale_markers=$(_tmpdir)/bootstrap-stale-markers || exit 1
   mkdir -p "$_bootstrap_stale" "$_bootstrap_stale_bin"
   cp -R "$_payload/." "$_bootstrap_stale/"
   HOME="$_bootstrap_home" PATH="$_release_fakebin:$PATH" \
@@ -535,9 +539,9 @@ else
     "$_bootstrap_stale_markers/archive"
 
   unset -f shdeps_update 2>/dev/null
-  _bootstrap_incompatible=$(_tmpdir)/bootstrap-incompatible
-  _bootstrap_incompatible_bin=$(_tmpdir)/bootstrap-incompatible-bin
-  _bootstrap_incompatible_markers=$(_tmpdir)/bootstrap-incompatible-markers
+  _bootstrap_incompatible=$(_tmpdir)/bootstrap-incompatible || exit 1
+  _bootstrap_incompatible_bin=$(_tmpdir)/bootstrap-incompatible-bin || exit 1
+  _bootstrap_incompatible_markers=$(_tmpdir)/bootstrap-incompatible-markers || exit 1
   mkdir -p "$_bootstrap_incompatible" "$_bootstrap_incompatible_bin"
   cp -R "$_payload/." "$_bootstrap_incompatible/"
   cat >"$_bootstrap_incompatible/shdeps" <<'SH'
@@ -563,9 +567,9 @@ SH
     "$_bootstrap_incompatible_markers/checksum"
 
   unset -f shdeps_update 2>/dev/null
-  _bootstrap_force=$(_tmpdir)/bootstrap-force
-  _bootstrap_force_bin=$(_tmpdir)/bootstrap-force-bin
-  _bootstrap_force_markers=$(_tmpdir)/bootstrap-force-markers
+  _bootstrap_force=$(_tmpdir)/bootstrap-force || exit 1
+  _bootstrap_force_bin=$(_tmpdir)/bootstrap-force-bin || exit 1
+  _bootstrap_force_markers=$(_tmpdir)/bootstrap-force-markers || exit 1
   mkdir -p "$_bootstrap_force" "$_bootstrap_force_bin"
   cp -R "$_payload/." "$_bootstrap_force/"
   HOME="$_bootstrap_home" PATH="$_release_fakebin:$PATH" \
@@ -587,9 +591,9 @@ SH
     "$_bootstrap_force_markers/checksum"
 
   unset -f shdeps_update 2>/dev/null
-  _bootstrap_provider_force=$(_tmpdir)/bootstrap-provider-force
-  _bootstrap_provider_force_bin=$(_tmpdir)/bootstrap-provider-force-bin
-  _bootstrap_provider_force_markers=$(_tmpdir)/bootstrap-provider-force-markers
+  _bootstrap_provider_force=$(_tmpdir)/bootstrap-provider-force || exit 1
+  _bootstrap_provider_force_bin=$(_tmpdir)/bootstrap-provider-force-bin || exit 1
+  _bootstrap_provider_force_markers=$(_tmpdir)/bootstrap-provider-force-markers || exit 1
   mkdir -p "$_bootstrap_provider_force" "$_bootstrap_provider_force_bin"
   cp -R "$_payload/." "$_bootstrap_provider_force/"
   _bootstrap_provider_force_rc=0

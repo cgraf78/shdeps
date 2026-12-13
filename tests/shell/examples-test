@@ -10,6 +10,8 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/helpers.sh"
 
+# The allocation returns mktemp's status directly to the test's errexit.
+# shellcheck disable=SC2311
 fixture=$(_tmpdir)
 example_home="$fixture/home"
 mkdir -p "$example_home"

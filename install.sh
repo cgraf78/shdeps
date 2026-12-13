@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# This installer also runs as a sourced Bash 3.2 script. Captured helpers must
+# report failures explicitly instead of inheriting the caller's errexit option.
 # Install, update, or bootstrap shdeps.
 #
 # Usage:
@@ -219,6 +221,7 @@ _install_transaction_wait_started_child() {
 
 # Run one exact external child. A trapped signal interrupts wait immediately;
 # the unreaped PID remains owned until bounded cancellation completes.
+# shellcheck disable=SC2311
 _install_transaction_run() {
   local child saved_debug
 
@@ -239,6 +242,7 @@ _install_transaction_run() {
 # Keep output capture inside the transaction API so callers do not reach for a
 # pipeline or command substitution. Those wrappers would change which process
 # owns the useful status and complicate exact-child cancellation.
+# shellcheck disable=SC2311
 _install_transaction_run_to_file() {
   local output="$1" child saved_debug
 
@@ -256,6 +260,7 @@ _install_transaction_run_to_file() {
 
 # Feed private input without putting it in argv while retaining the same exact
 # child registration and cancellation boundary as the other transaction runs.
+# shellcheck disable=SC2311
 _install_transaction_run_with_input() {
   local input="$1" child saved_debug
 
@@ -441,6 +446,7 @@ _github_token() {
   printf -v "$destination" '%s' "$selected"
 }
 
+# shellcheck disable=SC2311
 _curl_get() {
   local url="$1" out="$2" token="${3:-}" config
   case "$url" in
@@ -477,6 +483,7 @@ _curl_get() {
   esac
 }
 
+# shellcheck disable=SC2311
 _curl_get_release_asset() {
   local browser_url="$1" out="$2" token="${3:-}" api_url="${4:-}"
   local config have_api_fallback=0 _bearer_token_escaped _api_url_escaped
@@ -597,6 +604,7 @@ _repo_url_slug() {
   printf '%s\n' "$repo"
 }
 
+# shellcheck disable=SC2311
 _uses_default_repo_slug() {
   [[ "$(_repo_slug)" == "$(_repo_url_slug "$_SHDEPS_DEFAULT_REPO")" ]]
 }
@@ -608,8 +616,12 @@ _is_android() {
 
 _release_platform() {
   local os arch android=0
-  os=$(uname -s | tr '[:upper:]' '[:lower:]')
-  arch=$(uname -m | tr '[:upper:]' '[:lower:]')
+  # A failed probe can still print a platform. Keep its status separate from
+  # normalization so a sourced caller needs neither errexit nor pipefail.
+  os=$(uname -s) || return 1
+  arch=$(uname -m) || return 1
+  os=$(tr '[:upper:]' '[:lower:]' <<<"$os") || return 1
+  arch=$(tr '[:upper:]' '[:lower:]' <<<"$arch") || return 1
   _is_android && android=1
   case "$arch" in
     amd64) arch="x86_64" ;;
@@ -943,6 +955,7 @@ _install_directory_identity() {
   printf '%s\n' "$identity"
 }
 
+# shellcheck disable=SC2311
 _install_identity_matches() {
   local path="$1" expected="$2" actual=""
 
@@ -1096,6 +1109,7 @@ _install_transaction_track_staging_after_move() {
 
 # Cleanup commands are allowed after the signal latch is set. They still use an
 # exact child so a repeated signal cannot strand an unowned removal process.
+# shellcheck disable=SC2311
 _install_transaction_cleanup_run() {
   local rc=0 shielded=0 child saved_debug
 
@@ -1151,6 +1165,7 @@ _install_transaction_cleanup_run() {
 
 # Allocate an exclusive mode-700 sibling so a validated object can be renamed
 # away from its public pathname before recursive deletion begins.
+# shellcheck disable=SC2311
 _install_transaction_make_remove_quarantine() {
   local path="$1" parent candidate attempt=0
 
@@ -1485,6 +1500,7 @@ _install_transaction_exit() {
 # Keep signal ownership, child ownership, filesystem ownership, and trap
 # restoration inside one dynamic scope. This prevents sourced callers and
 # direct execution from observing different rollback semantics.
+# shellcheck disable=SC2311
 _install_transaction() {
   local mode="$1" src_dir="${2:-}" rc=0 cleanup_rc=0
   local _shdeps_tx_active=1 _shdeps_tx_signal=0 _shdeps_tx_child=""
@@ -1557,6 +1573,7 @@ _install_transaction() {
   return "$rc"
 }
 
+# shellcheck disable=SC2311
 _install_bundle_core() {
   local src_dir="$1" parent name rc=0
   local -a files dirs
@@ -1707,6 +1724,7 @@ _install_bundle() {
   _install_transaction bundle "$1"
 }
 
+# shellcheck disable=SC2311
 _release_can_replace_source_checkout() {
   local dir="$1" origin="" expected
 
@@ -1775,6 +1793,7 @@ _cleanup_installed_state_for_source_checkout() {
   fi
 }
 
+# shellcheck disable=SC2311
 _install_release_core() {
   local platform repo api_url token tmp json tag archive checksum
   local archive_url checksum_url archive_api_url checksum_api_url bundle
@@ -2142,6 +2161,7 @@ _activate_installed_tree() {
 # Install / update
 # ---------------------------------------------------------------------------
 
+# shellcheck disable=SC2311
 _install() {
   local script_dir rc=0
   script_dir=$(_script_dir) || return 1

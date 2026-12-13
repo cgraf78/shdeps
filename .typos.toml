@@ -1,0 +1,3 @@
+[default]
+# The extension identifies in-toto attestation artifacts in release assets.
+extend-ignore-re = ['\.intoto\b']

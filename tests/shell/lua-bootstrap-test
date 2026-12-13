@@ -13,6 +13,8 @@ if ! command -v lua >/dev/null 2>&1; then
   exit 0
 fi
 
+# The allocation returns mktemp's status directly to the test's errexit.
+# shellcheck disable=SC2311
 fixture=$(_tmpdir)
 bootstrap="$REPO_ROOT/lua/shdeps/bootstrap.lua"
 

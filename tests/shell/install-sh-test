@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC1091,SC2030,SC2031,SC2329
+# shellcheck disable=SC1091,SC2030,SC2031,SC2311,SC2329
 # install-sh-test — focused tests for install.sh helper functions.
 # SC2030/SC2031: command-substitution fixtures intentionally isolate exported
 # bootstrap variables, while mocked helpers inspect their dynamic local scope.
+# SC2311: these fixtures assert or deliberately handle captured helper status.
 # SC2329: subshell-local `uname` mocks are invoked indirectly by install.sh.
 #
 # install.sh is the curl-pipe bootstrap script; its helpers cannot be
@@ -550,6 +551,27 @@ _empty_android_env_platform=$(
 _assert_eq "release platform: empty Android variables keep Linux asset" \
   "linux-aarch64-musl" "$_empty_android_env_platform"
 
+for _failed_platform_probe in -s -m; do
+  _platform_probe_rc=0
+  _failed_platform=$(
+    set +o pipefail
+    uname() {
+      case "$1" in
+        -s) printf 'Linux\n' ;;
+        -m) printf 'aarch64\n' ;;
+        -o) printf 'GNU/Linux\n' ;;
+      esac
+      [[ "$1" != "$_failed_platform_probe" ]]
+    }
+    unset ANDROID_ROOT TERMUX_VERSION
+    _release_platform
+  ) || _platform_probe_rc=$?
+  _assert_eq "release platform: uname $_failed_platform_probe failure returns nonzero" \
+    1 "$_platform_probe_rc"
+  _assert_eq "release platform: uname $_failed_platform_probe failure selects no asset" \
+    "" "$_failed_platform"
+done
+
 echo "=== install.sh: _curl_config_quote ==="
 
 # The bearer token + URL are passed through `_curl_config_quote`
@@ -695,7 +717,7 @@ _evil_abs="$_archive_dir/evil-abs.tar.gz"
   # tar normally strips leading slashes; use the -P flag (GNU) or
   # --absolute-paths (BSD) to preserve them. Fall back to a manual
   # path manipulation that the consumer-side `case` test catches.
-  if tar --help 2>&1 | grep -q -- '--absolute-names'; then
+  if tar --help 2>&1 | grep -- '--absolute-names' >/dev/null; then
     tar -czPf evil-abs.tar.gz /tmp/shdeps-test-evil-marker 2>/dev/null ||
       tar -czf evil-abs.tar.gz --transform 's,^,/abs/,' -C stage_abs tmp/file 2>/dev/null ||
       cp "$_safe_archive" evil-abs.tar.gz
@@ -707,7 +729,8 @@ _evil_abs="$_archive_dir/evil-abs.tar.gz"
 # If the tar flavor refused to build one, the test is a no-op (the
 # `cp $_safe_archive` fallback would let the guard accept it), so guard
 # only-fail when we can confirm the archive actually has an abs path.
-if tar -tzf "$_evil_abs" 2>/dev/null | grep -qE '^/'; then
+# Let grep consume the listing so pipefail still reflects an actual tar error.
+if tar -tzf "$_evil_abs" 2>/dev/null | grep -E '^/' >/dev/null; then
   _assert_false "archive guard refuses absolute-path entries" \
     _archive_entries_safe "$_evil_abs"
 fi
@@ -719,13 +742,13 @@ _evil_dotdot="$_archive_dir/evil-dotdot.tar.gz"
   mkdir -p stage_dd
   printf 'evil\n' >stage_dd/file
   # `tar --transform` (GNU) rewrites the member name to include `..`.
-  if tar --help 2>&1 | grep -q -- '--transform'; then
+  if tar --help 2>&1 | grep -- '--transform' >/dev/null; then
     tar -czf evil-dotdot.tar.gz --transform 's,file,../escape,' -C stage_dd file
   else
     cp "$_safe_archive" evil-dotdot.tar.gz
   fi
 )
-if tar -tzf "$_evil_dotdot" 2>/dev/null | grep -qE '(^|/)\.\.(/|$)'; then
+if tar -tzf "$_evil_dotdot" 2>/dev/null | grep -E '(^|/)\.\.(/|$)' >/dev/null; then
   _assert_false 'archive guard refuses dot-dot traversal entries' \
     _archive_entries_safe "$_evil_dotdot"
 fi
@@ -742,7 +765,7 @@ _evil_symlink="$_archive_dir/evil-symlink.tar.gz"
   ln -s /etc/passwd stage_sym/link 2>/dev/null || ln -s target stage_sym/link
   tar -czf evil-symlink.tar.gz -C stage_sym .
 )
-if tar -tzvf "$_evil_symlink" 2>/dev/null | grep -q '^l'; then
+if tar -tzvf "$_evil_symlink" 2>/dev/null | grep '^l' >/dev/null; then
   _assert_false "archive guard refuses symlink entries" \
     _archive_entries_safe "$_evil_symlink"
 fi

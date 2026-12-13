@@ -21,6 +21,8 @@ else
   echo "SKIP: Fish syntax (fish not found)"
 fi
 
+# The allocation returns mktemp's status directly to the test's errexit.
+# shellcheck disable=SC2311
 fixture=$(_tmpdir)
 conf_dir="$fixture/conf"
 fake_bin="$fixture/bin"

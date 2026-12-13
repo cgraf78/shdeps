@@ -1,4 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
+# The process identity probe checks each read and validation explicitly.
+# shellcheck disable=SC2311
 set -euo pipefail
 
 # The standard matrix owns the full test suite. This job executes the
@@ -85,8 +87,7 @@ output=$(
     "$binary" list
 )
 printf '%s\n' "$output"
-printf '%s\n' "$output" |
-  grep -Eq '^termux-runtime[[:space:]]+pkg[[:space:]]+installed'
+grep -Eq '^termux-runtime[[:space:]]+pkg[[:space:]]+installed' <<<"$output"
 
 # Exercise the Android process APIs, signal latch, descendant attribution, and
 # conventional status in the real Termux runtime. Unit tests cannot validate
