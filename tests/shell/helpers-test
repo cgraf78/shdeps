@@ -34,6 +34,31 @@ fi
 
 echo "PASS: command-substitution temporary directory is removed on exit"
 
+if ! bash -c '
+  source "$1"
+  mktemp() { return 26; }
+  status=0
+  fixture=$(_mock_bin) || status=$?
+  [[ $status -eq 26 && -z "$fixture" ]]
+' bash "$REPO_ROOT/tests/shell/helpers.sh"; then
+  echo "FAIL: mock bin masked failure to create a temporary directory" >&2
+  exit 1
+fi
+echo "PASS: mock bin returns the temporary directory failure"
+
+if ! bash -c '
+  source "$1"
+  original_home=$HOME
+  mktemp() { return 26; }
+  status=0
+  _mock_home || status=$?
+  [[ $status -eq 26 && "$HOME" == "$original_home" ]]
+' bash "$REPO_ROOT/tests/shell/helpers.sh"; then
+  echo "FAIL: mock HOME changed the caller environment on a temporary directory failure" >&2
+  exit 1
+fi
+echo "PASS: mock HOME leaves the caller environment alone on allocation failure"
+
 caller_config=$(mktemp) || exit 1
 printf '[audit]\n\tsentinel = preserved\n' >"$caller_config"
 if ! GIT_CONFIG_GLOBAL="$caller_config" bash -c '

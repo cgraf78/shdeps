@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The two transaction probes intentionally rebind the same installer variables
 # in separate subshells so neither probe can contaminate the next one.
-# shellcheck disable=SC2030,SC2031
+# Captured helper results either propagate failure or assert the expected path.
+# shellcheck disable=SC2030,SC2031,SC2311
 # Smoke-test the curl-pipe installer path with a local release fixture.
 #
 # This script is intentionally Bash 3.2-compatible because CI runs it with
@@ -43,8 +44,10 @@ _sha256_line() {
 
 _platform_label() {
   local os arch android=0
-  os=$(uname -s | tr '[:upper:]' '[:lower:]')
-  arch=$(uname -m | tr '[:upper:]' '[:lower:]')
+  os=$(uname -s) || return 1
+  arch=$(uname -m) || return 1
+  os=$(tr '[:upper:]' '[:lower:]' <<<"$os") || return 1
+  arch=$(tr '[:upper:]' '[:lower:]' <<<"$arch") || return 1
   if [[ -n "${ANDROID_ROOT:-}" || -n "${TERMUX_VERSION:-}" || "$(uname -o 2>/dev/null)" == "Android" ]]; then
     android=1
   fi

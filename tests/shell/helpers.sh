@@ -186,9 +186,11 @@ trap _cleanup EXIT
 
 # Create a mock HOME, saving the original. Sets TEST_HOME, REAL_HOME, HOME.
 _mock_home() {
+  local fixture
+  fixture=$(_tmpdir) || return
   # shellcheck disable=SC2034  # REAL_HOME is used by callers
   REAL_HOME="$HOME"
-  TEST_HOME=$(_tmpdir)
+  TEST_HOME="$fixture"
   export HOME="$TEST_HOME"
   # Set git identity for test commits (CI has no global config)
   git config --global user.email "test@test.com"
@@ -197,9 +199,7 @@ _mock_home() {
 
 # Create a temp bin directory for mock commands. Returns the path.
 _mock_bin() {
-  local d
-  d=$(_tmpdir)
-  echo "$d"
+  _tmpdir
 }
 
 # ---------------------------------------------------------------------------
