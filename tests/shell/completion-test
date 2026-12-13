@@ -8,6 +8,19 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/helpers.sh"
 
+echo "=== completions: Fish syntax ==="
+if fish_bin=$(type -P fish); then
+  if "$fish_bin" --no-config --no-execute "$REPO_ROOT/completions/shdeps.fish"; then
+    _pass "Fish completion parses"
+  else
+    _fail "Fish completion parses"
+  fi
+elif [[ "${SHDEPS_TEST_REQUIRE_FISH:-0}" == 1 ]]; then
+  _fail "Fish is required for completion syntax tests"
+else
+  echo "SKIP: Fish syntax (fish not found)"
+fi
+
 fixture=$(_tmpdir)
 conf_dir="$fixture/conf"
 fake_bin="$fixture/bin"
