@@ -8524,6 +8524,56 @@ version() { printf 'saw-pkg\n'; }
     }
 
     #[test]
+    fn update_github_release_keeps_current_restic_on_forced_checks() {
+        let mut fixture = Fixture::new("release-restic-version");
+        fixture.write_lib();
+        let latest_url = "https://github.com/restic/restic/releases/latest";
+        fixture.client = FakeClient::default().with_redirect(
+            latest_url,
+            "https://github.com/restic/restic/releases/tag/v0.20.0",
+        );
+        let public = fixture.roots.bin_dir.join("restic");
+        write_executable(&public);
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+        manifest::upsert(
+            &manifest_path,
+            ManifestEntry::new(
+                "restic/restic",
+                "github:release",
+                "restic",
+                public.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let runner = FakeRunner::default().with_success(
+            public.to_str().unwrap(),
+            ["version"],
+            "restic 0.20.0 compiled with go1.27.4 on linux/amd64\n",
+        );
+
+        for _ in 0..2 {
+            let summary = run(
+                &[parse_entry("restic/restic|github:release|restic|-|-", None)],
+                &manifest::read(&manifest_path).unwrap(),
+                &fixture.context(&manifest_path, &runner, "apt"),
+                Options {
+                    force: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+
+            assert!(!summary.has_errors(), "{summary:#?}");
+            assert!(!summary.items[0].changed, "{summary:#?}");
+        }
+        // Matching latest tags must need neither asset metadata nor an install.
+        assert_eq!(
+            fixture.client.requests(),
+            vec![(latest_url.to_owned(), None); 2]
+        );
+    }
+
+    #[test]
     fn update_github_release_jobs_one_keeps_remote_checks_sequential() {
         let mut fixture = Fixture::new("release-prefetch-sequential");
         fixture.write_lib();
