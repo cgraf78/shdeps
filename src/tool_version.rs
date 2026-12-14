@@ -1,15 +1,13 @@
 //! Installed-tool version extraction.
 //!
-//! The process layer will own actually running `--version` and `-V` with a
-//! timeout. This module only classifies captured output so the compatibility
-//! rules are deterministic and cheap to test. That split matters because
-//! version probing happens on warm `list`/`check` paths where surprising hangs
-//! or expensive retries would make `shdeps` feel heavy.
+//! The process layer runs bounded version probes. This module only classifies
+//! captured output so compatibility rules remain deterministic and cheap to
+//! test. Warm `list` and `check` paths benefit from keeping process and parsing
+//! behavior separate.
 
 /// Extracts the first compatible version from captured probe output.
 ///
-/// `probes` must be ordered the same way the Bash reference probes commands:
-/// `--version` first, then `-V`. Dotted versions are preferred across probes
+/// `probes` must be in execution order. Dotted versions are preferred across probes
 /// before falling back to an integer-only token near the command name or the
 /// word `version`.
 #[must_use]

@@ -240,7 +240,7 @@ pub fn dep_exists_with_versions(
     package_installed(runner, package_name, pkg_mgr)
 }
 
-/// Extracts an installed command version using Bash-compatible probes.
+/// Extracts an installed command version using bounded version probes.
 #[must_use]
 pub fn dep_version(runner: &impl Runner, command: &str) -> Option<String> {
     probe_version(runner, command, false)
@@ -281,8 +281,18 @@ fn probe_version(runner: &impl Runner, command: &str, require_success: bool) -> 
         }
     }
 
-    for flag in ["--version", "-V"] {
-        if let Ok(output) = runner.run(command, &[flag], Some(VERSION_PROBE_TIMEOUT)) {
+    // Restic exposes a version subcommand in place of the usual flags.
+    // Match its basename so the owned executable uses the same probe.
+    let args: &[&str] = if Path::new(command)
+        .file_name()
+        .is_some_and(|name| name == "restic")
+    {
+        &["version"]
+    } else {
+        &["--version", "-V"]
+    };
+    for &arg in args {
+        if let Ok(output) = runner.run(command, &[arg], Some(VERSION_PROBE_TIMEOUT)) {
             if require_success && (!output.success || output.timed_out) {
                 continue;
             }
@@ -695,6 +705,7 @@ mod tests {
     use super::{
         Output, Process, Runner, command_path, dep_exists_with_versions, dep_version,
         detect_package_manager, package_installed, package_version, package_versions,
+        verified_version,
     };
 
     #[derive(Debug, Default)]
@@ -1183,6 +1194,65 @@ mod tests {
         );
 
         assert_eq!(dep_version(&runner, "ssh").as_deref(), Some("10.2p1"));
+    }
+
+    #[test]
+    fn dep_version_uses_restic_version_subcommand() {
+        let runner = FakeRunner::default().with_output(
+            "restic",
+            ["version"],
+            true,
+            "restic 0.20.0 compiled with go1.27.4 on linux/amd64\n",
+            "",
+        );
+
+        assert_eq!(dep_version(&runner, "restic").as_deref(), Some("0.20.0"));
+        assert_eq!(
+            runner.calls(),
+            [("restic".to_owned(), vec!["version".to_owned()])]
+        );
+    }
+
+    #[test]
+    fn verified_version_probes_owned_restic_path_by_basename() {
+        let command = "/managed/bin/restic";
+        let runner = FakeRunner::default().with_output(
+            command,
+            ["version"],
+            true,
+            "restic 0.20.0 compiled with go1.27.4 on linux/amd64\n",
+            "",
+        );
+
+        assert_eq!(
+            verified_version(&runner, Path::new(command)).as_deref(),
+            Some("0.20.0")
+        );
+        assert_eq!(
+            runner.calls(),
+            [(command.to_owned(), vec!["version".to_owned()])]
+        );
+    }
+
+    #[test]
+    fn dep_version_does_not_try_a_version_subcommand_for_other_basenames() {
+        let command = "/managed/restic/wrapped-restic";
+        let runner = FakeRunner::default().with_output(
+            command,
+            ["version"],
+            true,
+            "wrapped-restic 0.20.0\n",
+            "",
+        );
+
+        assert_eq!(dep_version(&runner, command), None);
+        assert_eq!(
+            runner.calls(),
+            [
+                (command.to_owned(), vec!["--version".to_owned()]),
+                (command.to_owned(), vec!["-V".to_owned()]),
+            ]
+        );
     }
 
     #[test]
