@@ -10,6 +10,7 @@
 set -uo pipefail
 
 SHDEPS_DIR="$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)"
+_repo_installer="$SHDEPS_DIR/install.sh"
 
 # shellcheck source=helpers.sh
 . "$(dirname "$0")/helpers.sh"
@@ -37,6 +38,15 @@ case "\${1:-}" in
           "pkg_mgr=" \\
           "force=\${SHDEPS_FORCE:-0}" \\
           "reinstall=\${SHDEPS_REINSTALL:-0}"
+        ;;
+      capability)
+        [[ "\${3:-}" == durable-tree-sync-v1 ]]
+        ;;
+      fsync-tree | fsync-dir)
+        if [[ -n "\${SHDEPS_TEST_MARKER_DIR:-}" ]]; then
+          mkdir -p "\$SHDEPS_TEST_MARKER_DIR"
+          printf '%s %s\n' "\$2" "\${3:-}" >>"\$SHDEPS_TEST_MARKER_DIR/fsync"
+        fi
         ;;
       link-extras | unlink-extras)
         ;;
@@ -567,6 +577,37 @@ SH
     "$_bootstrap_incompatible_markers/checksum"
 
   unset -f shdeps_update 2>/dev/null
+  _bootstrap_zero=$(_tmpdir)/bootstrap-zero || exit 1
+  _bootstrap_zero_bin=$(_tmpdir)/bootstrap-zero-bin || exit 1
+  _bootstrap_zero_markers=$(_tmpdir)/bootstrap-zero-markers || exit 1
+  mkdir -p "$_bootstrap_zero" "$_bootstrap_zero_bin"
+  cp -R "$_payload/." "$_bootstrap_zero/"
+  # Simulate crash data loss: metadata survived, payload data did not.
+  # The pinned installer copy (repo install.sh, as dot sources it) must
+  # recognize the damaged tree and repair it instead of sourcing the
+  # zero-byte wrapper.
+  : >"$_bootstrap_zero/shdeps"
+  : >"$_bootstrap_zero/shdeps.sh"
+  : >"$_bootstrap_zero/install.sh"
+  : >"$_bootstrap_zero/.shdeps-install.json"
+  : >"$_bootstrap_zero/.shdeps-install-owner"
+  chmod +x "$_bootstrap_zero/shdeps"
+  HOME="$_bootstrap_home" PATH="$_release_fakebin:$PATH" \
+    SHDEPS_TEST_RELEASE_DIR="$_release_dir" \
+    SHDEPS_TEST_RELEASE_TAG="$_updated_tag" \
+    SHDEPS_TEST_MARKER_DIR="$_bootstrap_zero_markers" \
+    SHDEPS_GIT_DEV_DIR="$_bootstrap_home/git" \
+    SHDEPS_RELEASE_API_URL="https://api.github.com/repos/cgraf78/shdeps/releases/latest" \
+    SHDEPS_DIR="$_bootstrap_zero" SHDEPS_BIN="$_bootstrap_zero_bin/shdeps" \
+    . "$_repo_installer" --bootstrap
+  _assert_eq "bootstrap zero-byte release: repairs damaged tree" \
+    "shdeps $_updated_tag" "$("$_bootstrap_zero_bin/shdeps" version)"
+  _assert_file_exists "bootstrap zero-byte release: downloads archive" \
+    "$_bootstrap_zero_markers/archive"
+  _assert_file_exists "bootstrap zero-byte release: syncs staged tree" \
+    "$_bootstrap_zero_markers/fsync"
+
+  unset -f shdeps_update 2>/dev/null
   _bootstrap_force=$(_tmpdir)/bootstrap-force || exit 1
   _bootstrap_force_bin=$(_tmpdir)/bootstrap-force-bin || exit 1
   _bootstrap_force_markers=$(_tmpdir)/bootstrap-force-markers || exit 1
@@ -625,5 +666,80 @@ SH
   _assert_file_exists "bootstrap provider force: downloads checksum" \
     "$_bootstrap_provider_force_markers/checksum"
 fi
+
+# Damaged-tree predicate safety branches: this predicate authorizes
+# replacing a tree, so its vetoes are tested directly.
+_pred_dir=$(_tmpdir)/predicate || exit 1
+mkdir -p "$_pred_dir"
+_pred_rc=0
+(
+  export SHDEPS_INSTALL_SH_NO_DISPATCH=1
+  # shellcheck disable=SC1091
+  . "$_repo_installer"
+  _mk() {
+    _d="$_pred_dir/$1"
+    mkdir -p "$_d"
+    printf 'x\n' >"$_d/shdeps"
+    chmod +x "$_d/shdeps"
+    printf 'x\n' >"$_d/shdeps.sh"
+    printf 'x\n' >"$_d/install.sh"
+    printf '{"method":"release"}\n' >"$_d/.shdeps-install.json"
+    printf 'x\n' >"$_d/README.md"
+  }
+  _expect() {
+    if _is_damaged_release_install_dir "$2"; then _got=damaged; else _got=not; fi
+    if [[ "$_got" != "$1" ]]; then
+      printf 'predicate %s: expected %s got %s\n' "$3" "$1" "$_got" >&2
+      exit 1
+    fi
+  }
+  _mk zero; : >"$_pred_dir/zero/shdeps"; : >"$_pred_dir/zero/.shdeps-install.json"
+  printf 'staging.1.2.3\n' >"$_pred_dir/zero/.shdeps-install-owner"
+  _expect damaged "$_pred_dir/zero" zero-with-owner-marker
+  _mk manual; printf '{"method":"manual"}\n' >"$_pred_dir/manual/.shdeps-install.json"
+  : >"$_pred_dir/manual/install.sh"
+  _expect not "$_pred_dir/manual" non-release-veto
+  _mk gitfile; : >"$_pred_dir/gitfile/shdeps"; printf 'gitdir: x\n' >"$_pred_dir/gitfile/.git"
+  _expect not "$_pred_dir/gitfile" gitfile-veto
+  _mk foreign; : >"$_pred_dir/foreign/shdeps"; mkdir "$_pred_dir/foreign/photos"
+  _expect not "$_pred_dir/foreign" unknown-entry-veto
+  _mk fifo; : >"$_pred_dir/fifo/shdeps"; rm "$_pred_dir/fifo/.shdeps-install.json"
+  mkfifo "$_pred_dir/fifo/.shdeps-install.json"
+  _expect not "$_pred_dir/fifo" fifo-metadata-veto
+  _aux="$_pred_dir/auxonly"; mkdir -p "$_aux/man" "$_aux/completions" "$_aux/lua"
+  _expect not "$_aux" aux-only-no-anchor
+  _mk missing; rm "$_pred_dir/missing/shdeps.sh" "$_pred_dir/missing/.shdeps-install.json"
+  : >"$_pred_dir/missing/shdeps"
+  _expect damaged "$_pred_dir/missing" missing-wrapper-metadata
+  _mk complete
+  mkdir -p "$_pred_dir/complete/man/man1" "$_pred_dir/complete/lua/shdeps"
+  printf 'x\n' >"$_pred_dir/complete/LICENSE"
+  printf 'x\n' >"$_pred_dir/complete/man/man1/shdeps.1"
+  printf 'x\n' >"$_pred_dir/complete/lua/shdeps.lua"
+  printf 'x\n' >"$_pred_dir/complete/lua/shdeps/core.lua"
+  printf 'x\n' >"$_pred_dir/complete/lua/shdeps/bootstrap.lua"
+  _expect not "$_pred_dir/complete" complete-bundle
+  : >"$_pred_dir/complete/lua/shdeps/bootstrap.lua"
+  _expect damaged "$_pred_dir/complete" zero-aux-payload
+  _case_dir="$_pred_dir/caseforeign"; mkdir -p "$_case_dir"
+  printf 'x\n' >"$_case_dir/SHDEPS"
+  printf 'x\n' >"$_case_dir/Shdeps.sh"
+  printf 'x\n' >"$_case_dir/readme.md"
+  shopt -s nocasematch
+  _expect not "$_case_dir" nocasematch-foreign
+  shopt -u nocasematch
+  set -f
+  _expect damaged "$_pred_dir/zero" noglob-damaged
+  set +f
+  # Complete bundle with zero owner marker: identity must fall back
+  # to device:inode or every forced reinstall refuses forever.
+  printf 'x\n' >"$_pred_dir/complete/lua/shdeps/bootstrap.lua"
+  : >"$_pred_dir/complete/.shdeps-install-owner"
+  _install_directory_identity "$_pred_dir/complete" >/dev/null || {
+    printf 'identity complete zero-owner: expected fallback\n' >&2
+    exit 1
+  }
+) || _pred_rc=$?
+_assert_exit "damaged predicate: safety branches" 0 "$_pred_rc"
 
 _test_summary

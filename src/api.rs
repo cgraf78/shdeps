@@ -18,6 +18,7 @@ use crate::cli;
 use crate::config;
 use crate::dep_links;
 use crate::dep_path;
+use crate::durability;
 use crate::errors::Error;
 use crate::extras;
 use crate::github_release_install;
@@ -38,12 +39,13 @@ const RELEASE_ARCHIVE_SYMLINK_LAUNCHER_CAPABILITY: &str =
     "release-archive-symlink-launcher-preservation-v1";
 const OWNED_SUBPROCESS_CANCELLATION_CAPABILITY: &str = "owned-subprocess-cancellation-v1";
 const PROMPT_FIFO_READER_BEFORE_EVENT_CAPABILITY: &str = "prompt-fifo-reader-before-event-v1";
+const DURABLE_TREE_SYNC_CAPABILITY: &str = "durable-tree-sync-v1";
 const WRAPPER_ABI: u32 = 1;
 
 fn capability_available(capability: &str, unix: bool, owned_subprocesses: bool) -> bool {
     match capability {
         RELEASE_ARCHIVE_LAUNCHER_CAPABILITY | RELEASE_ARCHIVE_SYMLINK_LAUNCHER_CAPABILITY => true,
-        PROMPT_FIFO_READER_BEFORE_EVENT_CAPABILITY => unix,
+        PROMPT_FIFO_READER_BEFORE_EVENT_CAPABILITY | DURABLE_TREE_SYNC_CAPABILITY => unix,
         OWNED_SUBPROCESS_CANCELLATION_CAPABILITY => owned_subprocesses,
         _ => false,
     }
@@ -122,6 +124,30 @@ where
                     1
                 },
             )
+        }
+        "fsync-tree" | "fsync-dir" => {
+            let [path] = rest else {
+                writeln!(stderr, "error: __api {command} requires exactly one path")?;
+                return Ok(2);
+            };
+            // Bootstrap installer durability bridge: install.sh has no
+            // portable per-file fsync of its own, so the staged candidate
+            // binary syncs its own tree before the installer renames it
+            // live, and the live binary syncs the destination parent after
+            // the rename. Capability-gated so old archives negotiate
+            // cleanly.
+            let result = if command == "fsync-tree" {
+                durability::sync_tree(Path::new(path))
+            } else {
+                durability::sync_dir(Path::new(path))
+            };
+            match result {
+                Ok(()) => Ok(0),
+                Err(error) => {
+                    writeln!(stderr, "error: {command} {path}: {error}")?;
+                    Ok(1)
+                }
+            }
         }
         "version" => {
             // This is wrapper-binary ABI, not the shdeps git commit version.

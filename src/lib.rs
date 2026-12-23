@@ -24,6 +24,7 @@ pub mod config;
 mod deferral_notice;
 pub mod dep_links;
 pub mod dep_path;
+pub mod durability;
 pub mod errors;
 pub mod external;
 pub mod extras;

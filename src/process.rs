@@ -676,7 +676,9 @@ pub(crate) fn is_executable(path: &Path) -> bool {
     let Ok(metadata) = fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
+    if !metadata.is_file() || metadata.len() == 0 {
+        // A zero-byte executable is crash data-loss damage, not a command:
+        // it would silently succeed doing nothing.
         return false;
     }
 

@@ -148,10 +148,13 @@ fn stage_dir(parent: &Path, tag: &str) -> io::Result<PathBuf> {
 /// release?" aligned with "is this archive complete enough to activate?".
 #[must_use]
 pub fn missing_required_file(dir: &Path) -> Option<&'static str> {
-    REQUIRED_FILES
-        .iter()
-        .copied()
-        .find(|path| !dir.join(path).is_file())
+    REQUIRED_FILES.iter().copied().find(|path| {
+        // A zero-byte required file is the signature of staged data that
+        // never reached disk before a crash; it is as missing as an absent
+        // file and must trigger repair rather than count as complete.
+        fs::metadata(dir.join(path))
+            .map_or(true, |metadata| !metadata.is_file() || metadata.len() == 0)
+    })
 }
 
 #[cfg(test)]
