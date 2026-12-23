@@ -742,6 +742,15 @@ Remote TTL stamps:
 $SHDEPS_STATE_DIR/<name>.*.stamp
 ```
 
+Refused releases (three lines: tag, SHA-256 of the refused executable, epoch
+seconds; removed after the next successful release install). Runs without a
+terminal do not try the same tag again for six hours. Not a TTL stamp despite
+its name:
+
+```text
+$SHDEPS_STATE_DIR/<name>.refused.stamp
+```
+
 Revision stamps:
 
 ```text
@@ -1680,6 +1689,8 @@ subprocess so the prelude and `__api` calls share context:
 - `SHDEPS_HOOK_PHASE`: one of `exists`, `version`, `install`, `post`,
   `uninstall`. Used by `__api` for diagnostic context only; does not gate
   behavior.
+- `SHDEPS_HOOK_ATTENDED`: `1` when the update has a terminal, else `0`. Hooks
+  run in their own session and cannot tell themselves.
 
 State-lock invariant (critical):
 

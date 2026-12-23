@@ -383,6 +383,17 @@ reporting it current, and does not refresh release freshness; a missing
 command and
 .B \-\-reinstall
 still fail.
+Before a release replaces an installed command, the staged binary is started
+once with
+.BR \-\-version .
+If the system kills it or does not permit the launch, as endpoint security can
+do until the user approves a new binary, the installed version is kept with a
+non-fatal warning that names the SHA-256 to approve. If that command came from
+another method, the change to a release fails instead and the command stays.
+Runs without a terminal
+try a refused release again after six hours. First installations and
+.B \-\-reinstall
+skip this check.
 .TP
 .B cargo
 Installs Rust crates via

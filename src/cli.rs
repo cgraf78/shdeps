@@ -955,8 +955,17 @@ where
             // managing dependencies without making every subsequent run
             // immediately retry the same failing endpoint.
             touch_self_update_stamp(&stamp_path, update_options.now, options, stderr)?;
-            let result =
-                self_update::release_archive(&dir, &metadata, &ProcessEnv, &Process, &Curl);
+            let result = self_update::release_archive(
+                &dir,
+                Some((
+                    &stamp::remote_path(&roots.state_dir, "shdeps", "refused"),
+                    update_options.now,
+                )),
+                &metadata,
+                &ProcessEnv,
+                &Process,
+                &Curl,
+            );
             crate::cancellation::check()?;
             match result {
                 Ok(summary) => {
@@ -1898,7 +1907,8 @@ where
             Ok(summary.exit_code())
         }
         Target::ReleaseArchive(metadata) => {
-            match self_update::release_archive(&dir, &metadata, &ProcessEnv, &Process, &Curl) {
+            match self_update::release_archive(&dir, None, &metadata, &ProcessEnv, &Process, &Curl)
+            {
                 Ok(summary) => {
                     crate::cancellation::check()?;
                     write_release_self_update(&summary, options.quiet, stdout, stderr)?;
@@ -3210,6 +3220,9 @@ where
                 writeln!(stdout, "shdeps: no update available ({current})")?;
             }
         }
+        ReleaseArchiveOutcome::Refused { tag, sha256 } => {
+            writeln!(stderr, "shdeps: {}", self_update_refused(tag, sha256))?;
+        }
         ReleaseArchiveOutcome::NoSelectableRelease => {
             writeln!(stderr, "shdeps: no stable release available")?;
         }
@@ -3230,6 +3243,17 @@ where
         }
     }
     Ok(())
+}
+
+fn self_update_refused(tag: &str, sha256: &str) -> String {
+    // `update` checks shdeps itself only once per TTL, so name the command
+    // that always tries.
+    crate::launch_probe::detail(
+        "the installed shdeps",
+        &format!("shdeps {tag}"),
+        sha256,
+        "run `shdeps self-update`",
+    )
 }
 
 fn write_update_source_self_update_result<E>(
@@ -3281,11 +3305,15 @@ fn write_update_release_self_update_result<E>(
 where
     E: Write,
 {
-    if !verbose {
+    // Only the user can resolve a refusal, so it is not verbose-only.
+    if !verbose && !matches!(summary.outcome, ReleaseArchiveOutcome::Refused { .. }) {
         return Ok(());
     }
 
     match &summary.outcome {
+        ReleaseArchiveOutcome::Refused { tag, sha256 } => {
+            writeln!(stderr, "warning: {}", self_update_refused(tag, sha256))?;
+        }
         ReleaseArchiveOutcome::Updated { tag } => {
             writeln!(stderr, "shdeps: update self-check installed {tag}")?;
         }
@@ -3579,6 +3607,25 @@ mod tests {
     use crate::config::Entry;
     use crate::update::{GroupSummary, Item, ItemReason, Summary};
     use crate::version;
+
+    #[test]
+    fn quiet_update_still_reports_a_refused_self_update() {
+        let summary = super::self_update::ReleaseArchiveSummary {
+            dir: std::path::PathBuf::from("/install/shdeps"),
+            outcome: super::ReleaseArchiveOutcome::Refused {
+                tag: "20260524-120000-deadbeef".to_owned(),
+                sha256: "abc123".to_owned(),
+            },
+        };
+        let mut stderr = Vec::new();
+
+        super::write_update_release_self_update_result(&summary, false, &mut stderr).unwrap();
+
+        let shown = String::from_utf8(stderr).unwrap();
+        for part in ["20260524-120000-deadbeef", "abc123", "`shdeps self-update`"] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+    }
 
     #[test]
     fn package_entry_can_bootstrap_a_method_prerequisite() {

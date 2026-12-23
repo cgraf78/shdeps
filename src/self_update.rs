@@ -129,6 +129,14 @@ pub enum ReleaseArchiveOutcome {
         /// Best selectable tag that was considered.
         candidate: String,
     },
+    /// The running version was kept because this system refused to start the
+    /// newer one.
+    Refused {
+        /// Release tag that was refused.
+        tag: String,
+        /// SHA-256 of the refused `shdeps` executable, for its approval.
+        sha256: String,
+    },
     /// No stable release was available.
     NoSelectableRelease,
     /// This host has no supported shdeps release artifact label.
@@ -159,7 +167,8 @@ impl ReleaseArchiveSummary {
             ReleaseArchiveOutcome::Updated { .. }
             | ReleaseArchiveOutcome::Repaired { .. }
             | ReleaseArchiveOutcome::NoUpdate { .. } => 0,
-            ReleaseArchiveOutcome::NoSelectableRelease
+            ReleaseArchiveOutcome::Refused { .. }
+            | ReleaseArchiveOutcome::NoSelectableRelease
             | ReleaseArchiveOutcome::UnsupportedPlatform
             | ReleaseArchiveOutcome::NoSupportedArtifact { .. } => 1,
         }
@@ -485,8 +494,12 @@ fn link_checkout_binary(dir: &Path, target: &str) -> Result<()> {
 }
 
 /// Runs the release-archive portion of `shdeps self-update`.
+///
+/// `refusals` names the record that keeps unattended runs from downloading and
+/// starting a release again soon after this system refused it.
 pub fn release_archive(
     dir: &Path,
+    refusals: Option<(&Path, u64)>,
     metadata: &Metadata,
     env: &impl Env,
     runner: &impl Runner,
@@ -580,15 +593,53 @@ pub fn release_archive(
         }
     };
 
+    // Without an executable to keep, a refused one is no loss.
+    let replaces_working = crate::process::executable_path(&dir.join("shdeps"));
+    if replaces_working {
+        if let Some(sha256) = refusals.and_then(|(record, now)| {
+            crate::launch_probe::recent_refusal(record, &release.tag, now, runner)
+        }) {
+            return Ok(ReleaseArchiveSummary {
+                dir: dir.to_path_buf(),
+                outcome: ReleaseArchiveOutcome::Refused {
+                    tag: release.tag,
+                    sha256,
+                },
+            });
+        }
+    }
+
     let stage_parent = dir
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
     let staged = release_stage::stage(&pair, &release.tag, &stage_parent, token.as_deref(), client)
         .map_err(ReleaseArchiveFailure::Stage)?;
-    if let Err(interrupted) = cancellation::check() {
+    let refused = if replaces_working {
+        // Every release answers this call without reading configuration.
+        crate::launch_probe::refused(runner, &staged.dir.join("shdeps"), &["__api", "version"])
+    } else {
+        Ok(None)
+    };
+    if let Ok(Some(sha256)) = refused {
+        let _ = fs::remove_dir_all(&staged.dir);
+        if let Some((record, now)) = refusals {
+            crate::launch_probe::remember(record, &release.tag, &sha256, now);
+        }
+        return Ok(ReleaseArchiveSummary {
+            dir: dir.to_path_buf(),
+            outcome: ReleaseArchiveOutcome::Refused {
+                tag: release.tag,
+                sha256,
+            },
+        });
+    }
+    let interrupted = refused
+        .map(|_| ())
+        .and_then(|()| cancellation::check().map_err(crate::Error::from));
+    if let Err(interrupted) = interrupted {
         let error = match fs::remove_dir_all(&staged.dir) {
-            Ok(()) => crate::Error::from(interrupted),
+            Ok(()) => interrupted,
             Err(cleanup) => std::io::Error::other(format!(
                 "{interrupted}; removing cancelled release staging directory also failed: {cleanup}"
             ))
@@ -743,13 +794,15 @@ mod tests {
     use crate::github::{Asset, Release};
     use crate::http::Client;
     use crate::install_metadata::{Metadata, Method, write};
-    use crate::process::{Output, Runner};
+    use crate::process::{Launch, Output, Runner};
     use crate::release_artifact::Pair;
     use crate::runtime::Env;
 
     #[derive(Debug, Default)]
     struct FakeRunner {
         outputs: BTreeMap<(String, Vec<String>), Output>,
+        refuses_launches: bool,
+        launches: std::sync::Mutex<Vec<(PathBuf, Vec<String>)>>,
     }
 
     impl FakeRunner {
@@ -794,6 +847,18 @@ mod tests {
                 ))
                 .cloned()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing fake command"))
+        }
+
+        fn launch(&self, program: &Path, args: &[&str], _timeout: Duration) -> io::Result<Launch> {
+            self.launches.lock().unwrap().push((
+                program.to_path_buf(),
+                args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ));
+            Ok(if self.refuses_launches {
+                Launch::Refused
+            } else {
+                Launch::Allowed
+            })
         }
     }
 
@@ -1288,7 +1353,7 @@ mod tests {
         );
 
         let summary =
-            release_archive(&dir, &metadata, &env, &FakeRunner::default(), &client).unwrap();
+            release_archive(&dir, None, &metadata, &env, &FakeRunner::default(), &client).unwrap();
 
         assert_eq!(
             summary.outcome,
@@ -1302,6 +1367,87 @@ mod tests {
             client.urls(),
             vec!["https://api.github.com/repos/cgraf78/shdeps/releases?per_page=100"]
         );
+    }
+
+    #[test]
+    fn release_archive_self_update_keeps_the_live_install_when_the_new_binary_is_refused() {
+        let root = temp_dir("release-update-refused");
+        let dir = root.join("shdeps");
+        fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("shdeps");
+        fs::write(&live, "old binary").unwrap();
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o755)).unwrap();
+        let record = root.join("refused");
+        let mut metadata = Metadata::new(Method::Release);
+        metadata.tag = Some("v2026.05.23".to_owned());
+        let env = FakeEnv::new()
+            .with_var("SHDEPS_TEST_PLATFORM", "linux")
+            .with_command("uname -m", "x86_64");
+        let archive_name = "shdeps-v2026.05.24-linux-x86_64-musl.tar.gz";
+        let archive_url =
+            format!("https://github.com/owner/tool/releases/download/v1/{archive_name}");
+        let archive = release_tar();
+        let checksum = format!("{}  {archive_name}\n", checksum::sha256_hex(&archive));
+        let client = FakeClient::new()
+            .with(
+                "https://api.github.com/repos/cgraf78/shdeps/releases?per_page=100",
+                releases_json("v2026.05.24").into_bytes(),
+            )
+            .with(&archive_url, archive)
+            .with(&format!("{archive_url}.sha256"), checksum.into_bytes());
+        let refusing = FakeRunner {
+            refuses_launches: true,
+            ..FakeRunner::default()
+        };
+
+        // The second, unattended run only repeats the message.
+        for now in [1_000, 2_000] {
+            let summary = release_archive(
+                &dir,
+                Some((&record, now)),
+                &metadata,
+                &env,
+                &refusing,
+                &client,
+            )
+            .unwrap();
+
+            assert_eq!(
+                summary.outcome,
+                ReleaseArchiveOutcome::Refused {
+                    tag: "v2026.05.24".to_owned(),
+                    sha256: checksum::sha256_hex(b"new binary"),
+                }
+            );
+            assert_eq!(summary.exit_code(), 1);
+            assert_eq!(fs::read(&live).unwrap(), b"old binary");
+        }
+        let launches = refusing.launches.lock().unwrap();
+        assert_eq!(launches.len(), 1, "{launches:?}");
+        assert_eq!(launches[0].1, ["__api", "version"]);
+        assert_eq!(
+            client
+                .urls()
+                .iter()
+                .filter(|url| **url == archive_url)
+                .count(),
+            1
+        );
+        let mut left = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(left, ["refused", "shdeps"], "staging must be removed");
+
+        // An explicit `self-update` tries again and installs once allowed.
+        let summary =
+            release_archive(&dir, None, &metadata, &env, &FakeRunner::default(), &client).unwrap();
+        assert!(matches!(
+            summary.outcome,
+            ReleaseArchiveOutcome::Updated { .. }
+        ));
+        assert_eq!(fs::read(&live).unwrap(), b"new binary");
     }
 
     #[test]
@@ -1336,7 +1482,7 @@ mod tests {
             );
 
         let summary =
-            release_archive(&dir, &metadata, &env, &FakeRunner::default(), &client).unwrap();
+            release_archive(&dir, None, &metadata, &env, &FakeRunner::default(), &client).unwrap();
 
         assert_eq!(
             summary.outcome,
@@ -1397,7 +1543,7 @@ mod tests {
             );
 
         let summary =
-            release_archive(&dir, &metadata, &env, &FakeRunner::default(), &client).unwrap();
+            release_archive(&dir, None, &metadata, &env, &FakeRunner::default(), &client).unwrap();
 
         assert_eq!(
             summary.outcome,
@@ -1444,8 +1590,8 @@ mod tests {
                 b"bad checksum".to_vec(),
             );
 
-        let failure =
-            release_archive(&dir, &metadata, &env, &FakeRunner::default(), &client).unwrap_err();
+        let failure = release_archive(&dir, None, &metadata, &env, &FakeRunner::default(), &client)
+            .unwrap_err();
 
         // A release archive is untrusted until checksum verification and
         // required-file validation both pass. A bad candidate must never move

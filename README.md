@@ -71,7 +71,9 @@ uncommitted changes (active development). `shdeps update` also performs a
 quiet, best-effort self-check for supported shdeps installs before dependency
 updates. That automatic check is TTL-gated by `SHDEPS_SELF_UPDATE_TTL`; use
 `--force` or `SHDEPS_FORCE=1` with `shdeps update` to bypass the self-update
-TTL.
+TTL. If the system refuses to start a new shdeps release, the installed one
+stays in place and the command names the SHA-256 to approve. Approve it, then
+run `shdeps self-update`; see [`github` installs](#github--automatic-github-install).
 
 ### Uninstalling
 
@@ -261,6 +263,20 @@ owned commands and explicit `--reinstall` still fail when no asset is available;
 `--force` checks immediately without granting permission to change providers.
 Shdeps continues to target the latest stable release and does not install an
 arbitrary older release as a fallback.
+
+Endpoint security can refuse to start a binary it has not seen before. Before a
+release replaces a command that is already installed, shdeps therefore starts
+the staged binary once with `--version` (the probe it also uses to read
+installed versions). If the system kills it or does not permit the launch, the
+installed version stays in place and the update reports a warning with the
+SHA-256 to approve. Approve it, then update again. If the installed command
+came from another method, the change to a release fails instead and the old
+command stays. Runs without a terminal try
+a refused release again after six hours, because each attempt downloads it and
+may open an approval dialog. Any other result, such as an error or a crash,
+does not stop the installation. A first installation is not checked, and
+`--reinstall` skips the check. Only the requested command is started, not other
+programs in the same archive.
 
 ### `github:repo` — GitHub Repos
 
