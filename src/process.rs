@@ -62,6 +62,19 @@ impl Output {
     }
 }
 
+/// Tells a shdeps call inside a hook that its update is attended. Hooks run in
+/// their own session, so they never have the update's terminal themselves.
+pub(crate) const HOOK_ATTENDED_ENV: &str = "SHDEPS_HOOK_ATTENDED";
+
+/// Whether the host let a program start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Launch {
+    /// It started. How it ended does not matter.
+    Allowed,
+    /// The host killed it (`SIGKILL`) or did not permit the launch (`EPERM`).
+    Refused,
+}
+
 /// Subprocess abstraction for deterministic tests.
 ///
 /// The production implementation uses the real host. Tests use a fake runner
@@ -83,6 +96,18 @@ pub trait Runner {
 
     /// Runs `program` with `args`, optionally enforcing `timeout`.
     fn run(&self, program: &str, args: &[&str], timeout: Option<Duration>) -> io::Result<Output>;
+
+    /// Starts `program` once, discarding its output, to learn whether the host
+    /// allows it. Fakes allow everything unless a test models a refusal.
+    fn launch(&self, _program: &Path, _args: &[&str], _timeout: Duration) -> io::Result<Launch> {
+        Ok(Launch::Allowed)
+    }
+
+    /// Returns whether a user can react to this run (see
+    /// `controlling_terminal`).
+    fn attended(&self) -> bool {
+        false
+    }
 
     /// Runs an absolute program from an absolute working directory with only
     /// the explicitly supplied environment and a mandatory timeout.
@@ -122,6 +147,15 @@ impl Runner for Process {
 
     fn run(&self, program: &str, args: &[&str], timeout: Option<Duration>) -> io::Result<Output> {
         run(program, args, timeout)
+    }
+
+    fn launch(&self, program: &Path, args: &[&str], timeout: Duration) -> io::Result<Launch> {
+        launch(program, args, timeout)
+    }
+
+    fn attended(&self) -> bool {
+        std::env::var_os(HOOK_ATTENDED_ENV).is_some_and(|value| value == "1")
+            || controlling_terminal()
     }
 
     fn run_env_clear(
@@ -255,6 +289,21 @@ pub(crate) fn verified_version(runner: &impl Runner, command: &Path) -> Option<S
     probe_version(runner, command.to_str()?, true)
 }
 
+/// Returns the arguments that make `command` print its version, in the order
+/// to try them.
+pub(crate) fn version_args(command: &str) -> &'static [&'static str] {
+    // Restic exposes a version subcommand in place of the usual flags.
+    // Match its basename so the owned executable uses the same probe.
+    if Path::new(command)
+        .file_name()
+        .is_some_and(|name| name == "restic")
+    {
+        &["version"]
+    } else {
+        &["--version", "-V"]
+    }
+}
+
 /// Shares version extraction while keeping display and usability contracts
 /// distinct. Only successful, non-timeout output can prove usability.
 fn probe_version(runner: &impl Runner, command: &str, require_success: bool) -> Option<String> {
@@ -281,17 +330,7 @@ fn probe_version(runner: &impl Runner, command: &str, require_success: bool) -> 
         }
     }
 
-    // Restic exposes a version subcommand in place of the usual flags.
-    // Match its basename so the owned executable uses the same probe.
-    let args: &[&str] = if Path::new(command)
-        .file_name()
-        .is_some_and(|name| name == "restic")
-    {
-        &["version"]
-    } else {
-        &["--version", "-V"]
-    };
-    for &arg in args {
+    for &arg in version_args(command) {
         if let Ok(output) = runner.run(command, &[arg], Some(VERSION_PROBE_TIMEOUT)) {
             if require_success && (!output.success || output.timed_out) {
                 continue;
@@ -437,6 +476,89 @@ fn run(program: &str, args: &[&str], timeout: Option<Duration>) -> io::Result<Ou
     let mut command = Command::new(program);
     command.args(args);
     run_command(command, timeout)
+}
+
+fn launch(program: &Path, args: &[&str], timeout: Duration) -> io::Result<Launch> {
+    match launch_status(program, args, timeout) {
+        Ok(Some(status)) if killed(status) => Ok(Launch::Refused),
+        Err(error) => {
+            // A signal that arrived first is not an answer. Any other error,
+            // such as a missing interpreter or a supervision problem on a busy
+            // host, is not a refusal: the caller installs as it always did.
+            cancellation::check()?;
+            Ok(if refused_launch(&error) {
+                Launch::Refused
+            } else {
+                Launch::Allowed
+            })
+        }
+        Ok(_) => Ok(Launch::Allowed),
+    }
+}
+
+/// Runs a program without output and returns how it ended, or `None` when it
+/// was still running at `timeout` and had to be stopped.
+fn launch_status(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    let mut child = loop {
+        cancellation::check()?;
+        // Each spawn adds its own child setup to the command, so a retry needs
+        // a new one.
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match cancellation::spawn_owned(&mut command, Isolation::DetachedSession, true) {
+            // A child that another worker is just forking can hold the staged
+            // file's write descriptor until it execs.
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(WAIT_POLL);
+            }
+            result => break result?,
+        }
+    };
+    loop {
+        if let Some(status) = child.wait_if_exited_and_tree_drained()? {
+            return Ok(Some(status));
+        }
+        if cancellation::received_signal().is_some() || Instant::now() >= deadline {
+            child.stop(cancellation::TERMINATE_SIGNAL)?;
+            cancellation::check()?;
+            return Ok(None);
+        }
+        thread::sleep(WAIT_POLL);
+    }
+}
+
+#[cfg(unix)]
+fn refused_launch(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn refused_launch(_error: &io::Error) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn killed(status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    status.signal() == Some(libc::SIGKILL)
+}
+
+#[cfg(not(unix))]
+fn killed(_status: std::process::ExitStatus) -> bool {
+    false
 }
 
 /// Runs a bounded command in a new process group without leaving the caller's
@@ -1448,6 +1570,71 @@ printf %s "$pid"; exit 1"#;
         assert!(!output.timed_out);
         assert_eq!(output.stdout, "out");
         assert_eq!(output.stderr, "err");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn launch_waits_for_a_program_that_is_still_open_for_writing() {
+        // Linux refuses to run a native file while any process can write it.
+        // A shell script has no such rule, so copy a real program.
+        let program = crate::test_support::temp_dir("launch-busy").join("sh");
+        std::fs::copy("/bin/sh", &program).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&program)
+            .unwrap();
+        // The limit passes while the file is busy: no answer about the host.
+        assert_eq!(
+            super::launch(&program, &["-c", "kill -KILL $$"], Duration::ZERO).unwrap(),
+            super::Launch::Allowed
+        );
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(writer);
+        });
+        let long = Duration::from_secs(60);
+        for (script, expected) in [
+            ("exit 0", super::Launch::Allowed),
+            ("kill -KILL $$", super::Launch::Refused),
+        ] {
+            assert_eq!(
+                super::launch(&program, &["-c", script], long).unwrap(),
+                expected,
+                "{script}"
+            );
+        }
+        released.join().unwrap();
+    }
+
+    #[test]
+    fn launch_reports_a_refusal_only_when_the_host_kills_the_program() {
+        let sh = Path::new("/bin/sh");
+        let long = Duration::from_secs(60);
+        for (script, expected) in [
+            ("kill -KILL $$", super::Launch::Refused),
+            ("exit 0", super::Launch::Allowed),
+            ("exit 137", super::Launch::Allowed),
+            ("kill -ABRT $$", super::Launch::Allowed),
+            ("kill -TERM $$", super::Launch::Allowed),
+        ] {
+            assert_eq!(
+                super::launch(sh, &["-c", script], long).unwrap(),
+                expected,
+                "{script}"
+            );
+        }
+        // Our own limit ends this one, so the host did not refuse it.
+        assert_eq!(
+            super::launch(sh, &["-c", "exec sleep 60"], Duration::ZERO).unwrap(),
+            super::Launch::Allowed
+        );
+        assert_eq!(
+            super::launch(Path::new("/nonexistent/tool"), &[], long).unwrap(),
+            super::Launch::Allowed
+        );
+        let error = std::io::Error::from_raw_os_error;
+        assert!(super::refused_launch(&error(libc::EPERM)));
+        assert!(!super::refused_launch(&error(libc::EACCES)));
     }
 
     #[test]

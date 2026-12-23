@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -19,6 +20,7 @@ use crate::github_release_install;
 use crate::hooks::MutationIntent;
 use crate::http::Client;
 use crate::jobs;
+use crate::launch_probe;
 use crate::manifest::{self, ManifestEntry};
 use crate::method;
 use crate::platform::RuntimeEnv;
@@ -65,11 +67,16 @@ pub(crate) fn install_with_prefetch(
         install_request(&request, &mut request_context)?
     };
     cancellation::check()?;
-    // An unavailable asset deliberately leaves ownership untouched. A failed
+    // An unavailable asset or a release that the host refuses to start
+    // deliberately leaves ownership untouched. A failed
     // metadata check still records the retained command: the manifest is the
     // ownership record, while freshness lives in the stamp, which that path
     // leaves stale so the next run retries.
-    if !outcome.failed && outcome.warning != Some(ItemReason::ReleaseAssetUnavailable) {
+    let kept_previous = matches!(
+        outcome.warning,
+        Some(ItemReason::ReleaseAssetUnavailable | ItemReason::ReleaseRefused)
+    );
+    if !outcome.failed && !kept_previous {
         // Ordering matters: write the manifest record BEFORE refreshing the
         // TTL stamp. If a crash/SIGINT lands between the two writes, the next
         // shdeps run must see "stamp older than manifest" (re-evaluate) rather
@@ -672,6 +679,45 @@ pub(crate) fn install_request(
             "release asset format changed; manual layout migration is required",
         ));
     }
+    // A command that is already here must survive a host that refuses to start
+    // the new release (see `launch_probe`). An explicit reinstall overrides
+    // that. A warning needs a release that is already owned, or a standalone
+    // install that no method owns yet. Otherwise this is a method change, which
+    // must fail so that the other method keeps its command and manifest row.
+    let replaces_command =
+        !context.options.reinstall && process::executable_path(request.public_bin);
+    let refusal_path = stamp::remote_path(&context.roots.state_dir, request.name, "refused");
+    let kept = current_version
+        .clone()
+        .unwrap_or_else(|| "the installed version".to_owned());
+    let owned = context.prior_release
+        || (adopting
+            && manifest::read(&manifest::path(&context.roots.state_dir))?
+                .get(request.name)
+                .is_none());
+    let refusal = |sha256: &str| {
+        let detail = launch_probe::detail(&kept, &selection.tag, sha256, "update again");
+        if !owned {
+            return failed(&detail);
+        }
+        ReleaseOutcome {
+            changed: false,
+            failed: false,
+            warning: Some(ItemReason::ReleaseRefused),
+            detail,
+            stamp: false,
+        }
+    };
+    if replaces_command {
+        if let Some(sha256) = launch_probe::recent_refusal(
+            &refusal_path,
+            &selection.tag,
+            context.options.now,
+            context.runner,
+        ) {
+            return Ok(refusal(&sha256));
+        }
+    }
     let asset_token = github_token(&env, context);
     let bytes = match github::download_asset(
         context.client,
@@ -782,90 +828,34 @@ pub(crate) fn install_request(
         }
     }
     cancellation::check()?;
-    if let Some(mutation) = context.mutation.as_deref_mut() {
-        mutation.begin()?;
+    let mut refused = None;
+    let published = publish(asset_kind, request, context.roots, &bytes, |staged| {
+        if replaces_command {
+            let args = &process::version_args(request.cmd)[..1];
+            if let Some(sha256) = launch_probe::refused(context.runner, staged, args)? {
+                refused = Some(sha256);
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+            }
+        }
+        // Nothing live has changed so far, and from here on it can: this is
+        // the last point to honor a signal and the first to owe a post hook.
+        cancellation::check()?;
+        if let Some(mutation) = context.mutation.as_deref_mut() {
+            mutation.begin()?;
+        }
+        Ok(())
+    });
+    if let Some(sha256) = refused {
+        launch_probe::remember(&refusal_path, &selection.tag, &sha256, context.options.now);
+        // A stamp from an earlier check must not report the kept version as
+        // fresh while the newer one waits.
+        github::invalidate_release_checks(&context.roots.state_dir, request.name)?;
+        return Ok(refusal(&sha256));
     }
-    match asset_kind {
-        AssetKind::Plain => {
-            github_release_install::install_plain_to(request.public_bin, &bytes)?;
-            clear_archive_bin_links(context, request);
-        }
-        AssetKind::Gz => {
-            github_release_install::install_gz_to(request.public_bin, &bytes)?;
-            clear_archive_bin_links(context, request);
-        }
-        AssetKind::Bz2 => {
-            github_release_install::install_bz2_to(request.public_bin, &bytes)?;
-            clear_archive_bin_links(context, request);
-        }
-        AssetKind::Xz => {
-            github_release_install::install_xz_to(request.public_bin, &bytes)?;
-            clear_archive_bin_links(context, request);
-        }
-        AssetKind::Zst => {
-            github_release_install::install_zst_to(request.public_bin, &bytes)?;
-            clear_archive_bin_links(context, request);
-        }
-        AssetKind::TarGz => {
-            github_release_install::install_tar_gz_to(
-                &context.roots.state_dir,
-                &context.roots.install_dir,
-                request.public_bin,
-                request.name,
-                request.cmd,
-                &bytes,
-            )?;
-        }
-        AssetKind::Tar => {
-            github_release_install::install_tar_to(
-                &context.roots.state_dir,
-                &context.roots.install_dir,
-                request.public_bin,
-                request.name,
-                request.cmd,
-                &bytes,
-            )?;
-        }
-        AssetKind::TarBz2 => {
-            github_release_install::install_tar_bz2_to(
-                &context.roots.state_dir,
-                &context.roots.install_dir,
-                request.public_bin,
-                request.name,
-                request.cmd,
-                &bytes,
-            )?;
-        }
-        AssetKind::TarZst => {
-            github_release_install::install_tar_zst_to(
-                &context.roots.state_dir,
-                &context.roots.install_dir,
-                request.public_bin,
-                request.name,
-                request.cmd,
-                &bytes,
-            )?;
-        }
-        AssetKind::TarXz => {
-            github_release_install::install_tar_xz_to(
-                &context.roots.state_dir,
-                &context.roots.install_dir,
-                request.public_bin,
-                request.name,
-                request.cmd,
-                &bytes,
-            )?;
-        }
-        AssetKind::Zip => {
-            github_release_install::install_zip_to(
-                &context.roots.state_dir,
-                &context.roots.install_dir,
-                request.public_bin,
-                request.name,
-                request.cmd,
-                &bytes,
-            )?;
-        }
+    published?;
+    launch_probe::forget(&refusal_path);
+    if !is_archive(asset_kind) {
+        clear_archive_bin_links(context, request);
     }
     // The TTL stamp is intentionally NOT refreshed here. The caller writes
     // the manifest record first and then touches the stamp, so a crash in
@@ -892,6 +882,45 @@ pub(crate) fn install_request(
         detail,
         stamp: true,
     })
+}
+
+/// Stages a downloaded asset and makes it live once `ready` accepts the staged
+/// executable.
+fn publish(
+    kind: AssetKind,
+    request: &ReleaseRequest<'_>,
+    roots: &Roots,
+    bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let (state, base) = (&roots.state_dir, &roots.install_dir);
+    let (public, name, cmd) = (request.public_bin, request.name, request.cmd);
+    match kind {
+        AssetKind::Plain => github_release_install::install_plain_to(public, bytes, ready),
+        AssetKind::Gz => github_release_install::install_gz_to(public, bytes, ready),
+        AssetKind::Bz2 => github_release_install::install_bz2_to(public, bytes, ready),
+        AssetKind::Xz => github_release_install::install_xz_to(public, bytes, ready),
+        AssetKind::Zst => github_release_install::install_zst_to(public, bytes, ready),
+        AssetKind::TarGz => {
+            github_release_install::install_tar_gz_to(state, base, public, name, cmd, bytes, ready)
+        }
+        AssetKind::Tar => {
+            github_release_install::install_tar_to(state, base, public, name, cmd, bytes, ready)
+        }
+        AssetKind::TarBz2 => {
+            github_release_install::install_tar_bz2_to(state, base, public, name, cmd, bytes, ready)
+        }
+        AssetKind::TarZst => {
+            github_release_install::install_tar_zst_to(state, base, public, name, cmd, bytes, ready)
+        }
+        AssetKind::TarXz => {
+            github_release_install::install_tar_xz_to(state, base, public, name, cmd, bytes, ready)
+        }
+        AssetKind::Zip => {
+            github_release_install::install_zip_to(state, base, public, name, cmd, bytes, ready)
+        }
+    }
+    .map(|_| ())
 }
 
 fn checksum_mismatch_detail(asset_name: &str, bytes: &[u8]) -> String {

@@ -1184,6 +1184,14 @@ fn apply_hook_env(
         .env("SHDEPS_BIN_DIR", &roots.bin_dir)
         .env("SHDEPS_CURRENT_DEP", name)
         .env("SHDEPS_HOOK_PHASE", phase)
+        .env(
+            crate::process::HOOK_ATTENDED_ENV,
+            if crate::process::Runner::attended(&crate::process::Process) {
+                "1"
+            } else {
+                "0"
+            },
+        )
         // Signal to any recursive `shdeps` invocation from inside the
         // hook that our parent already holds the per-state-dir flock.
         // The value is our own PID; the inner `StateLock::acquire`
@@ -1693,6 +1701,25 @@ version() { printf '%s\n' "$SHDEPS_BIN_DIR"; }
                 .find(|(name, _)| *name == "SHDEPS_HOOK_PLATFORM")
                 .and_then(|(_, value)| value),
             Some(std::ffi::OsStr::new("linux"))
+        );
+    }
+
+    #[test]
+    fn hook_environment_says_whether_the_update_is_attended() {
+        let mut command = Command::new("true");
+        let probe = BashCustomProbe::new("shdeps.sh");
+        apply_hook_env(&mut command, &roots(), "tool", "exists", &probe, None);
+        let expected = if crate::process::controlling_terminal() {
+            "1"
+        } else {
+            "0"
+        };
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(name, _)| *name == "SHDEPS_HOOK_ATTENDED")
+                .and_then(|(_, value)| value),
+            Some(std::ffi::OsStr::new(expected))
         );
     }
 

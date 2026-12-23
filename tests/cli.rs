@@ -2602,6 +2602,40 @@ fn update_explicit_github_release_fetches_without_bare_github_cache() {
 }
 
 #[test]
+fn update_keeps_a_working_release_when_the_system_kills_the_new_one() {
+    let fixture = Fixture::new("update-refused-release");
+    fixture.write("conf/deps.conf", "owner/tool github:release tool\n");
+    let working = "#!/bin/sh\nprintf 'tool 1.0.0\\n'\n";
+    let killed = "#!/bin/sh\nkill -KILL $$\n";
+    let update = |tag: &str, body: &str| {
+        let asset = host_linux_asset("tool", tag);
+        fixture.write_fake_curl(&release_json(tag, &[asset.as_str()]), body);
+        let path = format!("{}:/usr/bin:/bin", fixture.dir.join("fakebin").display());
+        run(fixture
+            .command(["update"])
+            .env("SHDEPS_FORCE", "1")
+            .env("PATH", path))
+    };
+    assert_success(&update("v1.0.0", working));
+
+    let output = update("v2.0.0", killed);
+
+    assert_success(&output);
+    let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    for part in [
+        "keeping 1.0.0",
+        "refused to start v2.0.0",
+        shdeps::checksum::sha256_hex(killed.as_bytes()).as_str(),
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("bin/tool")).unwrap(),
+        working
+    );
+}
+
+#[test]
 #[cfg(unix)]
 fn update_retires_extras_left_dangling_by_a_vanished_release_root() {
     use std::os::unix::fs::symlink;

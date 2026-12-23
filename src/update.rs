@@ -119,6 +119,9 @@ pub enum ItemReason {
     RepoPullFailed,
     /// The owned release remains usable while upstream assets are unavailable.
     ReleaseAssetUnavailable,
+    /// The owned release was kept because this system refused to start the
+    /// newer one, usually until its user approves it.
+    ReleaseRefused,
     /// An installed release was kept because its update check could not fetch
     /// release metadata (rate limit, outage), so it may be out of date.
     ReleaseMetadataUnavailable,
@@ -9740,6 +9743,269 @@ version() { printf 'saw-pkg\n'; }
         );
     }
 
+    const REFUSED_ASSET_URL: &str = "https://github.com/owner/tool/releases/download/v2/";
+
+    /// Publishes v2 of `owner/tool` beside a working v1 command, as an archive
+    /// or as a raw binary, for the tests of a host that refuses to start v2.
+    fn refused_release_fixture(name: &str, archive: bool) -> (Fixture, FakeRunner, String) {
+        let mut fixture = Fixture::new(name);
+        fixture.write_lib();
+        let asset = if archive {
+            "tool-linux-x86_64.tar.gz"
+        } else {
+            "tool-linux-x86_64"
+        };
+        let url = format!("{REFUSED_ASSET_URL}{asset}");
+        let body = if archive {
+            tar_gz(&[("tool-v2/bin/tool", b"new binary".as_slice(), 0o755)])
+        } else {
+            b"new binary".to_vec()
+        };
+        fixture.client = FakeClient::default()
+            .with(
+                "https://api.github.com/repos/owner/tool/releases?per_page=100",
+                format!(
+                    r#"[{{"tag_name":"v2.0.0","draft":false,"prerelease":false,
+                    "assets":[{{"name":"{asset}","browser_download_url":"{url}"}}]}}]"#
+                )
+                .into_bytes(),
+            )
+            .with(&url, body);
+        let public = fixture.roots.bin_dir.join("tool");
+        if archive {
+            let root = fixture.roots.install_dir.join("owner/tool");
+            let binary = root.join("bin/tool");
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            write_executable(&binary);
+            fs::write(
+                root.join(crate::github_release_install::ARCHIVE_LAYOUT_FILE),
+                "v1 archive\n",
+            )
+            .unwrap();
+            fs::create_dir_all(public.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&binary, &public).unwrap();
+        } else {
+            write_executable(&public);
+        }
+        manifest::upsert(
+            &manifest::path(&fixture.roots.state_dir),
+            ManifestEntry::new(
+                "owner/tool",
+                "github:release",
+                "tool",
+                public.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let mut runner = FakeRunner::default()
+            .with_success("uname", ["-m"], "x86_64\n")
+            .with_success(public.to_str().unwrap(), ["--version"], "tool 1.0.0\n");
+        runner.refuses = Some(b"new binary".to_vec());
+        (fixture, runner, url)
+    }
+
+    fn update_refused_release(
+        fixture: &Fixture,
+        runner: &FakeRunner,
+        options: Options,
+    ) -> super::Item {
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+        let mut summary = run(
+            &[parse_entry("owner/tool|github:release|tool|-|-", None)],
+            &manifest::read(&manifest_path).unwrap(),
+            &fixture.context(&manifest_path, runner, "apt"),
+            options,
+        )
+        .unwrap();
+        summary.items.remove(0)
+    }
+
+    fn launches(runner: &FakeRunner) -> usize {
+        runner
+            .calls()
+            .iter()
+            .filter(|call| *call == "launch --version")
+            .count()
+    }
+
+    #[test]
+    fn update_github_release_keeps_the_working_command_when_the_new_binary_is_refused() {
+        for archive in [true, false] {
+            let (fixture, mut runner, url) = refused_release_fixture("release-refused", archive);
+            let public = fixture.roots.bin_dir.join("tool");
+            let manifest_path = manifest::path(&fixture.roots.state_dir);
+            let before = (
+                fs::read(&manifest_path).unwrap(),
+                fs::read_link(&public).ok(),
+            );
+            let options = Options {
+                now: 1_000_000,
+                force: true,
+                ..Options::default()
+            };
+
+            // An earlier check that found the command current must not make a
+            // later run call it fresh.
+            crate::stamp::remote_touch(
+                &crate::stamp::remote_path(&fixture.roots.state_dir, "owner/tool", "release"),
+                1_000_000,
+            )
+            .unwrap();
+            // The second run is unattended too, so it only repeats the warning.
+            for now in [1_000_000, 1_001_800] {
+                let item = update_refused_release(&fixture, &runner, Options { now, ..options });
+                assert_eq!(item.status, super::ItemStatus::Warning, "{item:?}");
+                assert_eq!(item.reason, super::ItemReason::ReleaseRefused);
+                assert!(!item.changed);
+                for part in [
+                    "keeping 1.0.0",
+                    "v2.0.0",
+                    crate::checksum::sha256_hex(b"new binary").as_str(),
+                ] {
+                    assert!(item.detail.contains(part), "{part}: {}", item.detail);
+                }
+                assert_eq!(fs::read(&public).unwrap(), b"#!/bin/sh\n");
+                assert_eq!(
+                    (
+                        fs::read(&manifest_path).unwrap(),
+                        fs::read_link(&public).ok()
+                    ),
+                    before
+                );
+                let state = &fixture.roots.state_dir;
+                assert!(!crate::stamp::remote_path(state, "owner/tool", "release").exists());
+                assert!(!state.join(".pending-posts/owner/tool").exists());
+                for dir in [
+                    &fixture.roots.bin_dir,
+                    &fixture.roots.install_dir.join("owner"),
+                ] {
+                    let staged = fs::read_dir(dir)
+                        .into_iter()
+                        .flatten()
+                        .map(|entry| entry.unwrap().file_name())
+                        .filter(|name| name != "tool")
+                        .collect::<Vec<_>>();
+                    assert!(staged.is_empty(), "{}: {staged:?}", dir.display());
+                }
+            }
+            assert_eq!(launches(&runner), 1);
+            let downloads = |fixture: &Fixture| {
+                fixture
+                    .client
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|request| format!("{request:?}").contains(&url))
+                    .count()
+            };
+            assert_eq!(downloads(&fixture), 1);
+
+            // A user who is present gets another attempt, and an approved
+            // release then installs normally.
+            runner.attended = true;
+            let item = update_refused_release(&fixture, &runner, options);
+            assert_eq!(item.reason, super::ItemReason::ReleaseRefused);
+            assert_eq!((launches(&runner), downloads(&fixture)), (2, 2));
+            runner.refuses = None;
+            let item = update_refused_release(&fixture, &runner, options);
+            assert_eq!(item.status, super::ItemStatus::Changed, "{item:?}");
+            assert_eq!(fs::read(&public).unwrap(), b"new binary");
+            assert!(
+                !crate::stamp::remote_path(&fixture.roots.state_dir, "owner/tool", "refused")
+                    .exists()
+            );
+        }
+    }
+
+    #[test]
+    fn update_github_release_protects_a_command_without_a_readable_version() {
+        let (fixture, runner, _) = refused_release_fixture("release-refused-no-version", true);
+        let runner = FakeRunner {
+            refuses: runner.refuses,
+            ..FakeRunner::default().with_success("uname", ["-m"], "x86_64\n")
+        };
+
+        let item = update_refused_release(&fixture, &runner, Options::default());
+
+        assert_eq!(item.reason, super::ItemReason::ReleaseRefused, "{item:?}");
+        assert!(item.detail.contains("keeping the installed version"));
+        assert_eq!(
+            fs::read(fixture.roots.bin_dir.join("tool")).unwrap(),
+            b"#!/bin/sh\n"
+        );
+    }
+
+    #[test]
+    fn update_github_release_skips_the_launch_check_with_nothing_to_keep_or_on_reinstall() {
+        for reinstall in [false, true] {
+            let (fixture, runner, _) = refused_release_fixture("release-refused-skip", false);
+            let public = fixture.roots.bin_dir.join("tool");
+            if !reinstall {
+                fs::remove_file(&public).unwrap();
+            }
+
+            let item = update_refused_release(
+                &fixture,
+                &runner,
+                Options {
+                    reinstall,
+                    ..Options::default()
+                },
+            );
+
+            assert_eq!(item.status, super::ItemStatus::Changed, "{item:?}");
+            assert_eq!(fs::read(&public).unwrap(), b"new binary");
+            assert_eq!(launches(&runner), 0);
+        }
+    }
+
+    #[test]
+    fn update_github_release_refusal_fails_a_method_change_and_keeps_its_command() {
+        let (fixture, runner, _) = refused_release_fixture("release-refused-unowned", false);
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+        fs::remove_file(&manifest_path).unwrap();
+
+        let item = update_refused_release(&fixture, &runner, Options::default());
+
+        assert_eq!(item.status, super::ItemStatus::Failed, "{item:?}");
+        assert!(item.detail.contains("refused to start v2.0.0"));
+        assert_eq!(
+            fs::read(fixture.roots.bin_dir.join("tool")).unwrap(),
+            b"#!/bin/sh\n"
+        );
+        assert!(
+            manifest::read(&manifest_path)
+                .unwrap()
+                .get("owner/tool")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn update_github_release_interrupted_launch_check_changes_nothing() {
+        for archive in [true, false] {
+            let (fixture, mut runner, _) =
+                refused_release_fixture("release-refused-interrupted", archive);
+            runner.launch_interrupted = true;
+
+            let item = update_refused_release(&fixture, &runner, Options::default());
+
+            assert_eq!(item.status, super::ItemStatus::Failed, "{item:?}");
+            assert_eq!(
+                fs::read(fixture.roots.bin_dir.join("tool")).unwrap(),
+                b"#!/bin/sh\n"
+            );
+            assert!(
+                !fixture
+                    .roots
+                    .state_dir
+                    .join(".pending-posts/owner/tool")
+                    .exists()
+            );
+        }
+    }
+
     #[test]
     #[cfg(unix)]
     fn update_github_release_installs_tar_gz_archive_and_links_extras() {
@@ -10647,6 +10913,74 @@ version() { printf 'saw-pkg\n'; }
                 .install_dir
                 .join("cgraf78/dot/.shdeps-release-layout")
                 .is_file()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn update_github_release_refusal_is_reported_when_another_method_owns_a_standalone_root() {
+        let mut fixture = Fixture::new("release-standalone-refused-method");
+        fixture.write_lib();
+        let (_control, _old_release, public) = write_standalone_dot(&fixture);
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+        let custom = ManifestEntry::new("cgraf78/dot", "custom", "dot", "");
+        manifest::upsert(&manifest_path, custom.clone()).unwrap();
+        let before = fs::read(&public).unwrap();
+        fixture.client =
+            standalone_dot_client(STANDALONE_NEW, standalone_dot_archive(STANDALONE_NEW));
+        let runner = FakeRunner {
+            refuses_all: true,
+            ..standalone_dot_runner()
+        };
+
+        let summary = run_dot_update(&fixture, &manifest_path, &runner);
+
+        assert_eq!(summary.items[0].status, super::ItemStatus::Failed);
+        assert!(
+            summary.items[0].detail.contains("approve SHA-256"),
+            "{summary:#?}"
+        );
+        assert_eq!(fs::read(&public).unwrap(), before);
+        assert_eq!(
+            manifest::read(&manifest_path).unwrap().get("cgraf78/dot"),
+            Some(&custom)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn update_github_release_refusal_keeps_a_standalone_install_that_is_not_adopted_yet() {
+        // A host bootstrapped by the standalone installer has no manifest row
+        // yet, but it does have a working command to lose.
+        let mut fixture = Fixture::new("release-standalone-refused");
+        fixture.write_lib();
+        let (control, old_release, public) = write_standalone_dot(&fixture);
+        let before = (fs::read_link(&public).unwrap(), fs::read(&public).unwrap());
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+        fixture.client =
+            standalone_dot_client(STANDALONE_NEW, standalone_dot_archive(STANDALONE_NEW));
+        let runner = FakeRunner {
+            refuses_all: true,
+            ..standalone_dot_runner()
+        };
+
+        let summary = run_dot_update(&fixture, &manifest_path, &runner);
+
+        assert_eq!(
+            summary.items[0].reason,
+            super::ItemReason::ReleaseRefused,
+            "{summary:#?}"
+        );
+        assert_eq!(
+            (fs::read_link(&public).unwrap(), fs::read(&public).unwrap()),
+            before
+        );
+        assert!(control.exists() && old_release.exists());
+        assert!(
+            manifest::read(&manifest_path)
+                .unwrap()
+                .get("cgraf78/dot")
+                .is_none()
         );
     }
 
@@ -15536,6 +15870,11 @@ version() { printf 'saw-pkg\n'; }
     #[derive(Debug, Clone, Default)]
     struct FakeRunner {
         commands: std::collections::BTreeSet<String>,
+        /// Content of a binary that this host refuses to start.
+        refuses: Option<Vec<u8>>,
+        refuses_all: bool,
+        launch_interrupted: bool,
+        attended: bool,
         clean_programs: std::collections::BTreeMap<String, PathBuf>,
         clean_outputs: QueuedOutputs,
         clean_calls: std::sync::Arc<std::sync::Mutex<Vec<CleanCall>>>,
@@ -15780,6 +16119,32 @@ version() { printf 'saw-pkg\n'; }
                 unsafe { libc::raise(*signal) };
             }
             Ok(output)
+        }
+
+        fn launch(
+            &self,
+            program: &Path,
+            args: &[&str],
+            _timeout: Duration,
+        ) -> io::Result<crate::process::Launch> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("launch {}", args.join(" ")));
+            if self.launch_interrupted {
+                return Err(io::Error::other("interrupted by signal"));
+            }
+            Ok(
+                if self.refuses_all || self.refuses == Some(fs::read(program).unwrap()) {
+                    crate::process::Launch::Refused
+                } else {
+                    crate::process::Launch::Allowed
+                },
+            )
+        }
+
+        fn attended(&self) -> bool {
+            self.attended
         }
 
         fn run_env_clear(

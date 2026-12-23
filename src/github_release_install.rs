@@ -628,7 +628,15 @@ fn installed_payload(install_base: &Path, name: &str, public: &Path, cmd: &str) 
 }
 
 /// Installs a raw standalone release binary to an exact caller-owned path.
-pub(crate) fn install_plain_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
+///
+/// Like every `install_*_to` helper, this calls `ready` with the complete
+/// staged executable just before the live install changes. An error there
+/// removes the staged files and leaves everything as it was.
+pub(crate) fn install_plain_to(
+    target: &Path,
+    bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
     if bytes.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -640,6 +648,7 @@ pub(crate) fn install_plain_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
         fs::create_dir_all(parent)?;
     }
     let tmp = temp_path(target);
+    let _tmp_cleanup = RemoveOnDrop(tmp.clone());
 
     fs::write(&tmp, bytes)?;
     make_executable(&tmp)?;
@@ -647,6 +656,7 @@ pub(crate) fn install_plain_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
     // does not order durability and a crash could resurrect a zero-byte
     // executable at the public path.
     durability::sync_file(&tmp)?;
+    ready(&tmp)?;
 
     // `github:release` is the historical exception to shdeps' normal "never
     // overwrite regular files in SHDEPS_BIN_DIR" rule. Bash downloads/moves the
@@ -668,7 +678,11 @@ pub(crate) fn install_plain_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
 }
 
 /// Installs a gzip-compressed standalone release binary to an exact path.
-pub(crate) fn install_gz_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
+pub(crate) fn install_gz_to(
+    target: &Path,
+    bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
     let mut decoder = flate2::read::GzDecoder::new(bytes);
     let mut decoded = Vec::new();
     decoder.read_to_end(&mut decoded)?;
@@ -676,11 +690,15 @@ pub(crate) fn install_gz_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
     // Bash treats `.gz` release assets as compressed singles, not archives.
     // Reuse the plain-binary path after decompression so replacement and
     // executable-bit behavior stay identical to uncompressed release assets.
-    install_plain_to(target, &decoded)
+    install_plain_to(target, &decoded, ready)
 }
 
 /// Installs a bzip2-compressed standalone release binary to an exact path.
-pub(crate) fn install_bz2_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
+pub(crate) fn install_bz2_to(
+    target: &Path,
+    bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
     let mut decoder = bzip2::read::BzDecoder::new(bytes);
     let mut decoded = Vec::new();
     decoder.read_to_end(&mut decoded)?;
@@ -688,26 +706,34 @@ pub(crate) fn install_bz2_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
     // Like `.gz`, Bash treats `.bz2` assets as compressed single binaries.
     // Keep the decompression-only difference isolated so raw release ownership
     // behavior has one implementation in `install_plain_to`.
-    install_plain_to(target, &decoded)
+    install_plain_to(target, &decoded, ready)
 }
 
 /// Installs an xz-compressed standalone release binary to an exact path.
-pub(crate) fn install_xz_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
+pub(crate) fn install_xz_to(
+    target: &Path,
+    bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
     let mut decoder = xz2::read::XzDecoder::new(bytes);
     let mut decoded = Vec::new();
     decoder.read_to_end(&mut decoded)?;
 
-    install_plain_to(target, &decoded)
+    install_plain_to(target, &decoded, ready)
 }
 
 /// Installs a zstd-compressed standalone release binary to an exact path.
-pub(crate) fn install_zst_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
+pub(crate) fn install_zst_to(
+    target: &Path,
+    bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
     let decoded = zstd::stream::decode_all(bytes)?;
 
     // `.zst` completes the Bash compressed-single behavior. Keep all public
     // bin ownership in `install_plain_to` so adding formats does not accidentally
     // drift from the raw release replacement contract.
-    install_plain_to(target, &decoded)
+    install_plain_to(target, &decoded, ready)
 }
 
 /// Installs a gzip-compressed tar archive and links to an exact public path.
@@ -718,10 +744,18 @@ pub(crate) fn install_tar_gz_to(
     name: &str,
     cmd: &str,
     bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
-    install_archive(state_dir, install_base, public, name, cmd, false, |dest| {
-        archive::unpack_tar_gz(bytes, dest).map(|_| ())
-    })
+    install_archive(
+        state_dir,
+        install_base,
+        public,
+        name,
+        cmd,
+        false,
+        |dest| archive::unpack_tar_gz(bytes, dest).map(|_| ()),
+        ready,
+    )
 }
 
 /// Installs an uncompressed tar archive and links to an exact public path.
@@ -732,10 +766,18 @@ pub(crate) fn install_tar_to(
     name: &str,
     cmd: &str,
     bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
-    install_archive(state_dir, install_base, public, name, cmd, false, |dest| {
-        archive::unpack_tar(bytes, dest).map(|_| ())
-    })
+    install_archive(
+        state_dir,
+        install_base,
+        public,
+        name,
+        cmd,
+        false,
+        |dest| archive::unpack_tar(bytes, dest).map(|_| ()),
+        ready,
+    )
 }
 
 /// Installs a bzip2-compressed tar archive and links to an exact public path.
@@ -746,10 +788,18 @@ pub(crate) fn install_tar_bz2_to(
     name: &str,
     cmd: &str,
     bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
-    install_archive(state_dir, install_base, public, name, cmd, false, |dest| {
-        archive::unpack_tar_bz2(bytes, dest).map(|_| ())
-    })
+    install_archive(
+        state_dir,
+        install_base,
+        public,
+        name,
+        cmd,
+        false,
+        |dest| archive::unpack_tar_bz2(bytes, dest).map(|_| ()),
+        ready,
+    )
 }
 
 /// Installs a zstd-compressed tar archive and links to an exact public path.
@@ -760,10 +810,18 @@ pub(crate) fn install_tar_zst_to(
     name: &str,
     cmd: &str,
     bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
-    install_archive(state_dir, install_base, public, name, cmd, false, |dest| {
-        archive::unpack_tar_zst(bytes, dest).map(|_| ())
-    })
+    install_archive(
+        state_dir,
+        install_base,
+        public,
+        name,
+        cmd,
+        false,
+        |dest| archive::unpack_tar_zst(bytes, dest).map(|_| ()),
+        ready,
+    )
 }
 
 /// Installs an xz-compressed tar archive and links to an exact public path.
@@ -774,10 +832,18 @@ pub(crate) fn install_tar_xz_to(
     name: &str,
     cmd: &str,
     bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
-    install_archive(state_dir, install_base, public, name, cmd, false, |dest| {
-        archive::unpack_tar_xz(bytes, dest).map(|_| ())
-    })
+    install_archive(
+        state_dir,
+        install_base,
+        public,
+        name,
+        cmd,
+        false,
+        |dest| archive::unpack_tar_xz(bytes, dest).map(|_| ()),
+        ready,
+    )
 }
 
 /// Installs a zip archive and links to an exact public path.
@@ -788,12 +854,21 @@ pub(crate) fn install_zip_to(
     name: &str,
     cmd: &str,
     bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
-    install_archive(state_dir, install_base, public, name, cmd, true, |dest| {
-        archive::unpack_zip(bytes, dest).map(|_| ())
-    })
+    install_archive(
+        state_dir,
+        install_base,
+        public,
+        name,
+        cmd,
+        true,
+        |dest| archive::unpack_zip(bytes, dest).map(|_| ()),
+        ready,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_archive(
     state_dir: &Path,
     install_base: &Path,
@@ -802,6 +877,7 @@ fn install_archive(
     cmd: &str,
     allow_non_executable_exact_binary: bool,
     extract: impl FnOnce(&Path) -> io::Result<()>,
+    ready: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
     let install_dir = install_base.join(name);
     // Classify the public command before the switch: a fallback switch may
@@ -867,6 +943,7 @@ fn install_archive(
     // payload data durable, and a crash in that window resurrects
     // zero-byte files. Failure leaves the previous install untouched.
     durability::sync_tree(&content_root)?;
+    ready(&binary)?;
     // See `switch_root` for the backup/exchange/rollback contract.
     let parked = switch_root(&content_root, &install_dir, public, &relative_binary)?;
     let source = install_dir.join(relative_binary);
@@ -1469,6 +1546,11 @@ mod tests {
 
     use crate::link_state::{self, Kind};
 
+    /// Accepts every staged binary.
+    fn ready(_staged: &std::path::Path) -> crate::Result<()> {
+        Ok(())
+    }
+
     #[test]
     #[cfg(unix)]
     fn archive_marker_never_follows_a_symlinked_install_root() {
@@ -1594,6 +1676,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap_err();
 
@@ -1774,7 +1857,7 @@ mod tests {
     fn plain_install_writes_executable_binary() {
         let dir = temp_dir("plain");
 
-        let path = super::install_plain_to(&dir.join("bin/tool"), b"binary").unwrap();
+        let path = super::install_plain_to(&dir.join("bin/tool"), b"binary", ready).unwrap();
 
         assert_eq!(path, dir.join("bin/tool"));
         assert_eq!(fs::read(&path).unwrap(), b"binary");
@@ -1789,7 +1872,7 @@ mod tests {
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(&target, b"user-owned").unwrap();
 
-        super::install_plain_to(&dir.join("bin/tool"), b"release").unwrap();
+        super::install_plain_to(&dir.join("bin/tool"), b"release", ready).unwrap();
 
         assert_eq!(fs::read(target).unwrap(), b"release");
     }
@@ -1800,7 +1883,7 @@ mod tests {
         let dir = temp_dir("gz-single");
         let bytes = gzip(b"binary");
 
-        let target = super::install_gz_to(&dir.join("tool"), &bytes).unwrap();
+        let target = super::install_gz_to(&dir.join("tool"), &bytes, ready).unwrap();
 
         assert_eq!(target, dir.join("tool"));
         assert_eq!(fs::read(&target).unwrap(), b"binary");
@@ -1813,7 +1896,7 @@ mod tests {
         let dir = temp_dir("bz2-single");
         let bytes = bzip2(b"binary");
 
-        let target = super::install_bz2_to(&dir.join("tool"), &bytes).unwrap();
+        let target = super::install_bz2_to(&dir.join("tool"), &bytes, ready).unwrap();
 
         assert_eq!(target, dir.join("tool"));
         assert_eq!(fs::read(&target).unwrap(), b"binary");
@@ -1826,7 +1909,7 @@ mod tests {
         let dir = temp_dir("xz-single");
         let bytes = xz(b"binary");
 
-        let target = super::install_xz_to(&dir.join("tool"), &bytes).unwrap();
+        let target = super::install_xz_to(&dir.join("tool"), &bytes, ready).unwrap();
 
         assert_eq!(target, dir.join("tool"));
         assert_eq!(fs::read(&target).unwrap(), b"binary");
@@ -1839,7 +1922,7 @@ mod tests {
         let dir = temp_dir("zst-single");
         let bytes = zstd(b"binary");
 
-        let target = super::install_zst_to(&dir.join("tool"), &bytes).unwrap();
+        let target = super::install_zst_to(&dir.join("tool"), &bytes, ready).unwrap();
 
         assert_eq!(target, dir.join("tool"));
         assert_eq!(fs::read(&target).unwrap(), b"binary");
@@ -1863,6 +1946,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
 
@@ -1908,6 +1992,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes_v1,
+            ready,
         )
         .unwrap();
         assert!(dir.join("bin/old-helper").is_symlink());
@@ -1919,6 +2004,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes_v2,
+            ready,
         )
         .unwrap();
 
@@ -1947,6 +2033,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes_v1,
+            ready,
         )
         .unwrap();
         assert!(dir.join("bin/tool").is_symlink());
@@ -1959,6 +2046,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes_v2,
+            ready,
         )
         .unwrap();
 
@@ -1989,6 +2077,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
 
@@ -2020,6 +2109,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
 
@@ -2053,6 +2143,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
 
@@ -2095,6 +2186,7 @@ mod tests {
                 "owner/tool",
                 "tool",
                 bytes,
+                ready,
             )
             .unwrap();
 
@@ -2156,6 +2248,7 @@ mod tests {
                 "owner/tool",
                 "tool",
                 &bytes,
+                ready,
             )
             .unwrap();
 
@@ -2243,6 +2336,7 @@ mod tests {
             "owner/tool",
             "tool",
             &launcher_archives()[0].0,
+            ready,
         )
         .unwrap();
 
@@ -2320,6 +2414,7 @@ mod tests {
             "owner/tool",
             "tool",
             &launcher_archives()[0].0,
+            ready,
         )
         .unwrap();
 
@@ -2350,6 +2445,7 @@ mod tests {
             "owner/tool",
             "tool",
             &tar_gz(&[("tool-v2.0/tool", b"new".as_slice(), 0o755)]),
+            ready,
         )
         .unwrap();
 
@@ -2416,6 +2512,7 @@ mod tests {
                 "owner/tool",
                 "tool",
                 &launcher_archives()[0].0,
+                ready,
             )
             .unwrap();
 
@@ -2443,6 +2540,7 @@ mod tests {
             "owner/tool",
             "tool",
             &tar_gz(&[("tool-v2.0/tool", b"new".as_slice(), 0o755)]),
+            ready,
         )
         .unwrap();
 
@@ -2500,6 +2598,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes_v1,
+            ready,
         )
         .unwrap();
 
@@ -2510,6 +2609,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes_v2,
+            ready,
         )
         .unwrap();
 
@@ -2549,6 +2649,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes_v1,
+            ready,
         )
         .unwrap();
         let original_link = fs::read_link(&original_public).unwrap();
@@ -2568,6 +2669,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes_v2,
+            ready,
         )
         .unwrap_err();
 
@@ -2624,6 +2726,7 @@ mod tests {
                     "owner/tool",
                     "tool",
                     &tar_gz(&[("tool", b"v2".as_slice(), 0o755)]),
+                    ready,
                 )
             };
             let error = if exchange {
@@ -2671,6 +2774,7 @@ mod tests {
             "owner/tool",
             "tool",
             &tar_gz(&[("tool-v1.0/bin/tool", b"release".as_slice(), 0o755)]),
+            ready,
         )
         .unwrap();
 
@@ -2928,6 +3032,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
 
@@ -2969,6 +3074,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
 
@@ -3000,6 +3106,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
 
@@ -3024,6 +3131,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap_err();
 
@@ -3052,6 +3160,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
 
@@ -3082,6 +3191,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
 
@@ -3112,6 +3222,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
 
@@ -3146,6 +3257,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
 
@@ -3173,6 +3285,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
         let target = public.canonicalize().unwrap();
@@ -3197,6 +3310,7 @@ mod tests {
             "owner/tool",
             "tool",
             &bytes,
+            ready,
         )
         .unwrap();
         let target = public.canonicalize().unwrap();

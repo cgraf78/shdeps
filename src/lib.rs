@@ -39,6 +39,7 @@ pub mod hooks;
 pub mod http;
 pub mod install_metadata;
 pub mod jobs;
+mod launch_probe;
 pub mod link_state;
 pub mod manifest;
 mod method;
