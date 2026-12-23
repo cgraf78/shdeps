@@ -59,6 +59,18 @@ if ! bash -c '
 fi
 echo "PASS: mock HOME leaves the caller environment alone on allocation failure"
 
+if ! bash -c '
+  set -eu
+  source "$1"
+  _mock_home
+  [[ $(git config --global --type=bool maintenance.auto) == false &&
+    $(git config --global gc.auto) == 0 ]]
+' bash "$REPO_ROOT/tests/shell/helpers.sh"; then
+  echo "FAIL: fixture Git can start background maintenance" >&2
+  exit 1
+fi
+echo "PASS: fixture Git never starts background maintenance"
+
 caller_config=$(mktemp) || exit 1
 printf '[audit]\n\tsentinel = preserved\n' >"$caller_config"
 if ! GIT_CONFIG_GLOBAL="$caller_config" bash -c '
