@@ -76,6 +76,39 @@ impl std::fmt::Display for HttpStatusError {
 
 impl std::error::Error for HttpStatusError {}
 
+/// Error payload for a request that ended without an HTTP answer.
+///
+/// Displays as curl's own text, which can quote the URL or proxy it was given.
+/// Callers that write to logs others can read must use `code()` instead.
+#[derive(Debug)]
+pub(crate) struct CurlError {
+    code: Option<i32>,
+    detail: String,
+}
+
+impl CurlError {
+    /// Creates a payload for curl's exit `code`, `None` when a signal ended it.
+    pub(crate) fn new(code: Option<i32>, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+        }
+    }
+
+    /// curl's exit code, `None` when a signal ended it.
+    pub(crate) fn code(&self) -> Option<i32> {
+        self.code
+    }
+}
+
+impl std::fmt::Display for CurlError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for CurlError {}
+
 /// Production HTTP client backed by the host `curl` command.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Curl;
@@ -191,7 +224,9 @@ fn run_curl(args: &[&str], request_bounds: &[&str], config: &str) -> io::Result<
 }
 
 fn response(output: Output) -> io::Result<Vec<u8>> {
-    let has_status_trailer = output.status.success() || output.status.code() == Some(22);
+    // Some curl versions report an HTTP error under `--fail` as 56, the code of
+    // a lost connection, instead of 22. The status tells the two apart.
+    let has_status_trailer = matches!(output.status.code(), Some(0 | 22 | 56));
     let (body, status) = if has_status_trailer {
         split_status_suffix(output.stdout)
     } else {
@@ -207,7 +242,10 @@ fn response(output: Output) -> io::Result<Vec<u8>> {
     if let Some(status) = status.filter(|&status| status >= 400) {
         return Err(io::Error::other(HttpStatusError::new(status, detail)));
     }
-    Err(io::Error::other(detail))
+    Err(io::Error::other(CurlError::new(
+        output.status.code(),
+        detail,
+    )))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,6 +507,47 @@ mod tests {
 
         // Release assets can be large and must retain progress-based bounds.
         assert!(!CURL_GET_ARGS.contains(&"--max-time"));
+    }
+
+    #[cfg(unix)]
+    fn failed_output(wait_status: i32, stdout: &str) -> std::io::Error {
+        use std::os::unix::process::ExitStatusExt;
+        super::response(std::process::Output {
+            status: std::process::ExitStatus::from_raw(wait_status),
+            stdout: stdout.into(),
+            stderr: b"curl: text\n".to_vec(),
+        })
+        .unwrap_err()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn response_reads_the_http_status_under_either_curl_exit() {
+        for exit in [22, 56] {
+            let error = failed_output(exit << 8, "\n401\n");
+            let payload = error.get_ref().unwrap();
+            let status = payload.downcast_ref::<super::HttpStatusError>().unwrap();
+            assert_eq!(status.status(), 401, "curl exit {exit}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn response_keeps_the_curl_exit_without_an_http_error() {
+        // 000: no answer. 200: the connection broke during the body.
+        // A signal leaves no exit code.
+        for (wait_status, stdout, code) in [
+            (7 << 8, "\n000\n", Some(7)),
+            (56 << 8, "\n000\n", Some(56)),
+            (56 << 8, "[{\n200\n", Some(56)),
+            (9, "", None),
+        ] {
+            let error = failed_output(wait_status, stdout);
+            let payload = error.get_ref().unwrap();
+            let curl = payload.downcast_ref::<super::CurlError>().unwrap();
+            assert_eq!(curl.code(), code);
+            assert_eq!(error.to_string(), "curl: text");
+        }
     }
 
     #[test]

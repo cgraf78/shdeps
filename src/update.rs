@@ -9050,7 +9050,10 @@ version() { printf 'saw-pkg\n'; }
 
         assert!(summary.has_errors());
         assert_eq!(summary.failed, ["owner/tool"]);
-        assert_eq!(summary.items[0].detail, "release metadata fetch failed");
+        assert_eq!(
+            summary.items[0].detail,
+            "release metadata fetch failed: missing fake URL https://api.github.com/repos/owner/tool/releases?per_page=100"
+        );
         assert!(
             manifest::read(&manifest_path)
                 .unwrap()
@@ -9458,9 +9461,13 @@ version() { printf 'saw-pkg\n'; }
     }
 
     #[test]
-    fn unclassified_metadata_fetch_failure_keeps_legacy_details() {
-        let fixture = Fixture::new("release-metadata-legacy-missing");
+    fn unclassified_metadata_fetch_failure_names_its_cause() {
+        let mut fixture = Fixture::new("release-metadata-legacy-missing");
         fixture.write_lib();
+        fixture.client = FakeClient::default().with_status_error(
+            "https://api.github.com/repos/owner/tool/releases?per_page=100",
+            502,
+        );
         let manifest_path = manifest::path(&fixture.roots.state_dir);
 
         let summary = run(
@@ -9472,7 +9479,10 @@ version() { printf 'saw-pkg\n'; }
         .unwrap();
 
         assert!(summary.has_errors());
-        assert_eq!(summary.items[0].detail, "release metadata fetch failed");
+        assert_eq!(
+            summary.items[0].detail,
+            "release metadata fetch failed: HTTP 502"
+        );
 
         let fixture = Fixture::new("release-metadata-legacy-installed");
         fixture.write_lib();
@@ -9512,7 +9522,10 @@ version() { printf 'saw-pkg\n'; }
 
         assert!(summary.has_errors());
         assert_eq!(summary.failed, ["owner/tool"]);
-        assert_eq!(summary.items[0].detail, "release metadata fetch failed");
+        assert_eq!(
+            summary.items[0].detail,
+            "release metadata fetch failed: missing fake URL https://api.github.com/repos/owner/tool/releases?per_page=100"
+        );
     }
 
     #[test]

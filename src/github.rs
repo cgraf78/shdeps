@@ -464,21 +464,61 @@ pub enum FetchFailure {
 /// credentials. Errors without an HTTP status payload stay `Other` so test
 /// fakes and network failures keep today's behavior.
 pub fn fetch_failure(error: &crate::errors::Error) -> FetchFailure {
-    let crate::errors::Error::Io(io_error) = error else {
-        return FetchFailure::Other;
-    };
-    let Some(status) = io_error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<crate::http::HttpStatusError>())
-        .map(crate::http::HttpStatusError::status)
-    else {
-        return FetchFailure::Other;
-    };
-    match status {
-        403 | 429 => FetchFailure::RateLimited,
-        404 => FetchFailure::NotFound,
+    match http_status(error) {
+        Some(403 | 429) => FetchFailure::RateLimited,
+        Some(404) => FetchFailure::NotFound,
         _ => FetchFailure::Other,
     }
+}
+
+/// Names in one line why a `fetch_releases*` call failed.
+///
+/// `FetchFailure::Other` covers failures that call for different reactions: a
+/// lost connection is worth another try, a rejected token is not. The line has
+/// `HTTP <status>` when GitHub answered and `curl exit <code>` when it did not,
+/// so a log shows which one it was.
+///
+/// The words are ours and never curl's or GitHub's: curl quotes a proxy
+/// setting it cannot parse, password included, and a parser quotes the reply.
+pub(crate) fn fetch_failure_cause(error: &crate::errors::Error) -> String {
+    if let Some(status) = http_status(error) {
+        return format!("HTTP {status}");
+    }
+    let crate::errors::Error::Io(io_error) = error else {
+        return "unreadable reply".to_owned();
+    };
+    let Some(code) = payload::<crate::http::CurlError>(io_error).map(crate::http::CurlError::code)
+    else {
+        // curl did not run: it is missing, or the run was cancelled.
+        return io_error.to_string();
+    };
+    let Some(code) = code else {
+        return "curl was killed".to_owned();
+    };
+    let words = match code {
+        5 => "could not use the proxy",
+        6 => "could not resolve the host",
+        7 => "could not connect",
+        28 => "timed out",
+        35 => "TLS handshake failed",
+        52 | 56 => "connection lost",
+        60 => "certificate not trusted",
+        _ => "request failed",
+    };
+    format!("{words} (curl exit {code})")
+}
+
+/// HTTP status of a failed request, `None` when no response arrived.
+fn http_status(error: &crate::errors::Error) -> Option<u16> {
+    let crate::errors::Error::Io(io_error) = error else {
+        return None;
+    };
+    payload::<crate::http::HttpStatusError>(io_error).map(crate::http::HttpStatusError::status)
+}
+
+/// The transport's typed payload in `error`, when it carries a `T`.
+fn payload<T: std::error::Error + 'static>(error: &io::Error) -> Option<&T> {
+    error.get_ref()?.downcast_ref()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1126,6 +1166,64 @@ mod tests {
             super::fetch_failure(&json_error),
             super::FetchFailure::Other
         );
+    }
+
+    fn io_cause(payload: impl Into<Box<dyn std::error::Error + Send + Sync + 'static>>) -> String {
+        super::fetch_failure_cause(&crate::errors::Error::Io(std::io::Error::other(payload)))
+    }
+
+    #[test]
+    fn fetch_failure_cause_names_the_http_status() {
+        let error = crate::http::HttpStatusError::new(401, "Bad credentials");
+        assert_eq!(io_cause(error), "HTTP 401");
+    }
+
+    #[test]
+    fn fetch_failure_cause_names_the_curl_exit() {
+        use crate::http::CurlError;
+        for (code, cause) in [
+            (6, "could not resolve the host (curl exit 6)"),
+            (7, "could not connect (curl exit 7)"),
+            (28, "timed out (curl exit 28)"),
+            (56, "connection lost (curl exit 56)"),
+            (43, "request failed (curl exit 43)"),
+        ] {
+            assert_eq!(io_cause(CurlError::new(Some(code), "text")), cause);
+        }
+    }
+
+    #[test]
+    fn fetch_failure_cause_covers_a_killed_curl() {
+        let error = crate::http::CurlError::new(None, "");
+        assert_eq!(io_cause(error), "curl was killed");
+    }
+
+    #[test]
+    fn fetch_failure_cause_never_quotes_curl() {
+        // What curl prints for a proxy password with an unescaped slash.
+        let error = crate::http::CurlError::new(
+            Some(5),
+            "curl: (5) Unsupported proxy syntax in 'http://user:pa/ss@proxy.example:8080'",
+        );
+        assert_eq!(io_cause(error), "could not use the proxy (curl exit 5)");
+    }
+
+    #[test]
+    fn fetch_failure_cause_reports_a_curl_that_did_not_start() {
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let expected = error.to_string();
+        assert_eq!(
+            super::fetch_failure_cause(&crate::errors::Error::Io(error)),
+            expected
+        );
+    }
+
+    #[test]
+    fn fetch_failure_cause_does_not_quote_an_unreadable_reply() {
+        let error = crate::errors::Error::Json(
+            serde_json::from_str::<Vec<String>>("{\"private\": 1}").unwrap_err(),
+        );
+        assert_eq!(super::fetch_failure_cause(&error), "unreadable reply");
     }
 
     struct FakeClient {
