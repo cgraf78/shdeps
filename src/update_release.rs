@@ -555,14 +555,19 @@ pub(crate) fn install_request(
                         stamp: false,
                     });
                 }
-                return Ok(failed(match failure {
+                return Ok(failed(&match failure {
                     github::FetchFailure::RateLimited => {
                         "GitHub API rate limit exceeded; retry after the window resets or set GH_TOKEN"
+                            .to_owned()
                     }
                     github::FetchFailure::NotFound => {
                         "no GitHub release metadata (repo missing, private, or unreleased)"
+                            .to_owned()
                     }
-                    github::FetchFailure::Other => "release metadata fetch failed",
+                    github::FetchFailure::Other => format!(
+                        "release metadata fetch failed: {}",
+                        github::fetch_failure_cause(&error)
+                    ),
                 }));
             }
         };
