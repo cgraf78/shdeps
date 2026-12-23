@@ -21,6 +21,10 @@ case "${TMPDIR:-/tmp}" in
 esac
 _SHDEPS_TEST_TMP_ROOT=$(mktemp -d) || exit 1
 
+# shellcheck source=isolate.sh
+. "${BASH_SOURCE[0]%/*}/isolate.sh"
+_isolate_home "$_SHDEPS_TEST_TMP_ROOT" || exit 1
+
 # Git treats inherited repository and configuration selectors as higher
 # priority than the fixture's working directory and local configuration.
 unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_DIR GIT_GRAFT_FILE

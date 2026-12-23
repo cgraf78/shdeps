@@ -22,6 +22,7 @@ program	tests/shell/helpers.sh
 program	tests/shell/install-sh-test
 program	tests/shell/install-interruption-test
 program	tests/shell/installer-flow-test
+program	tests/shell/isolate.sh
 program	tests/shell/lua-api-test
 program	tests/shell/lua-bootstrap-test
 program	tests/shell/release-scripts-test
