@@ -17,8 +17,10 @@ permissions:
 
 jobs:
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@c311a7d2c282c84726771e77258807dbe3cd6390
     with:
+      # The pull request already ran macOS on the files that a merge pushes.
+      macos-on-main: when-changed
       # rust-version is a compatibility promise, so exercise it inside the
       # shared required gate instead of leaving the README badge aspirational.
       # The shared defaults own Clippy's locked all-target/all-feature scope and
@@ -75,8 +77,10 @@ jobs:
         SHDEPS_RUST_CLI=target/release/shdeps tests/shell/shdeps-wrapper-test
 
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@c311a7d2c282c84726771e77258807dbe3cd6390
     with:
+      # The pull request already ran macOS on the files that a merge pushes.
+      macos-on-main: when-changed
       # Cross-distribution package-manager behavior is shdeps' product surface,
       # so the broad shell matrix is intentional rather than shared-CI drift.
       matrix-set: full
@@ -97,7 +101,7 @@ jobs:
         tests/shell/release-scripts-test
 
   bash32:
-    uses: cgraf78/actions/.github/workflows/bash32-ci.yml@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+    uses: cgraf78/actions/.github/workflows/bash32-ci.yml@c311a7d2c282c84726771e77258807dbe3cd6390
     with:
       # install.sh runs before shdeps can provide a newer shell, including on
       # stock macOS. This compatibility gate is therefore product behavior,
@@ -140,4 +144,4 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This
       # gate verifies every unavoidable action literal and all vendored release
       # scripts still match that single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@c311a7d2c282c84726771e77258807dbe3cd6390
