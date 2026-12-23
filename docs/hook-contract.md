@@ -50,7 +50,10 @@ behavior lives in Rust (`src/hook_toolkit.rs`, bridged through `__api`).
 ## Sudo prompt and retry
 
 Initial mutating hook subprocesses are deliberately detached with closed stdin
-so cancellation and timeouts can kill their complete session.
+so cancellation and timeouts can kill their complete session. A hook that
+exceeds `SHDEPS_HOOK_TIMEOUT_SECS` (300 by default) fails like a hook that
+returned nonzero: its dependency is named, other dependencies and hooks still
+run, and a later run retries it.
 `shdeps_require_sudo` must not prompt from that detached child: after a failed
 `sudo -n` probe it requests authentication from the attached parent, which
 pauses progress, runs the prompt, and retries the hook once. Without a
