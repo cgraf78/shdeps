@@ -29,6 +29,12 @@ unset GIT_PREFIX GIT_QUARANTINE_PATH GIT_REPLACE_REF_BASE GIT_SHALLOW_FILE
 unset GIT_TEMPLATE_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE
 unset GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_SYSTEM
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$_SHDEPS_TEST_TMP_ROOT/gitconfig"
+# A fixture clone copies the packs and loose objects of the checkout under
+# test. In a long-lived checkout that is enough for `git pull` to start its
+# automatic cleanup in the background, which then keeps writing into the clone
+# while a test removes it.
+printf '[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n' \
+  >"$GIT_CONFIG_GLOBAL" || exit 1
 
 # install.sh publishes the physical Lua tree so a stable link never depends on
 # an intermediate directory symlink. macOS commonly exposes this distinction:
