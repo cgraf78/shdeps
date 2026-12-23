@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::durability;
 use crate::install_metadata::{self, Metadata};
 use crate::release_stage::Staged;
 
@@ -27,6 +28,15 @@ pub struct Activation {
 pub enum Failure {
     /// Metadata could not be written into the staged tree before activation.
     Metadata(io::Error),
+    /// Staged payload or destination parent could not be synced to storage.
+    /// `backup` names the retained previous install when the switch had
+    /// already committed, so the orphan is never anonymous.
+    Durability {
+        /// Underlying sync error.
+        error: io::Error,
+        /// Retained previous install, when one exists.
+        backup: Option<PathBuf>,
+    },
     /// Existing install could not be moved aside.
     Backup(io::Error),
     /// Staged install could not be moved into place.
@@ -44,6 +54,14 @@ impl fmt::Display for Failure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Metadata(error) => write!(formatter, "metadata write failed: {error}"),
+            Self::Durability { error, backup } => match backup {
+                Some(backup) => write!(
+                    formatter,
+                    "durability sync failed after activation: {error}; previous install retained at {}",
+                    backup.display()
+                ),
+                None => write!(formatter, "durability sync failed: {error}"),
+            },
             Self::Backup(error) => write!(formatter, "backup failed: {error}"),
             Self::Switch(error) => write!(formatter, "activation failed: {error}"),
             Self::Rollback { switch, rollback } => {
@@ -74,6 +92,14 @@ pub fn activate(
     install_metadata::write(&staged.dir, metadata)
         .map_err(|error| Failure::Metadata(io::Error::other(error.to_string())))?;
 
+    // Rename is atomic visibility, not durability. Sync the whole staged
+    // tree before it can become live so a crash cannot resurrect it with
+    // zero-byte payload files; failure here leaves the old install intact.
+    durability::sync_tree(&staged.dir).map_err(|error| Failure::Durability {
+        error,
+        backup: None,
+    })?;
+
     let backup = backup_path(install_dir);
     let had_existing = install_dir.exists();
     if had_existing {
@@ -103,6 +129,17 @@ pub fn activate(
         // underlying switch error.
         let _ = remove_path(&staged.dir);
         return Err(Failure::Switch(switch));
+    }
+
+    // Sync the destination parent before discarding the backup: until the
+    // rename itself is durable, the backup is the only guaranteed copy.
+    if let Some(parent) = install_dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            durability::sync_dir(parent).map_err(|error| Failure::Durability {
+                error,
+                backup: had_existing.then(|| backup.clone()),
+            })?;
+        }
     }
 
     if had_existing {

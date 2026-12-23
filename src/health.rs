@@ -1188,11 +1188,11 @@ fn executable(metadata: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file() && metadata.len() > 0 && metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        metadata.is_file()
+        metadata.is_file() && metadata.len() > 0
     }
 }
 

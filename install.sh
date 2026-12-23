@@ -331,14 +331,150 @@ _script_dir() {
 
 _is_bundle_dir() {
   local dir="$1"
-  [[ -x "$dir/shdeps" && -f "$dir/.shdeps-install.json" ]]
+  # Non-empty is part of validity: a staged tree whose data never reached
+  # disk before a crash reappears with zero-byte payload files, and an
+  # existence/executable check alone would activate that damage.
+  # Keep this list in lockstep with REQUIRED_FILES in
+  # src/release_stage.rs: shell and Rust must agree on what a complete
+  # bundle is, or aux-payload damage activates and never repairs.
+  [[ -x "$dir/shdeps" && -s "$dir/shdeps" &&
+    -s "$dir/shdeps.sh" && -s "$dir/install.sh" &&
+    -s "$dir/.shdeps-install.json" &&
+    -s "$dir/README.md" && -s "$dir/LICENSE" &&
+    -s "$dir/man/man1/shdeps.1" && -s "$dir/lua/shdeps.lua" &&
+    -s "$dir/lua/shdeps/core.lua" &&
+    -s "$dir/lua/shdeps/bootstrap.lua" ]]
 }
 
 _is_release_install_dir() {
   local dir="$1"
 
-  [[ -d "$dir" && ! -d "$dir/.git" ]] || return 1
+  [[ -d "$dir" && ! -e "$dir/.git" && ! -L "$dir/.git" ]] || return 1
+  # Regular-file check before grep: FIFO or device metadata must never
+  # block the installer.
+  [[ -f "$dir/.shdeps-install.json" ]] || return 1
   grep -q '"method"[[:space:]]*:[[:space:]]*"release"' "$dir/.shdeps-install.json" 2>/dev/null
+}
+
+# A release tree damaged by data loss (zero-byte or missing payload files,
+# unreadable metadata) cannot prove ownership through its metadata: the
+# metadata is one of the files that was lost. Ownership is instead the
+# exact bundle shape in the designated install directory. The claim is
+# deliberately narrow because every caller replaces the tree:
+# - no .git in any form (directory, gitfile worktree, or symlink);
+# - only known bundle top-level entries (unknown extras are foreign);
+# - core entries, when present, are regular files;
+# - at least three known bundle entries survive;
+# - readable metadata naming a non-release method vetoes the claim;
+# - a complete bundle is never damaged, whatever its metadata says.
+_is_damaged_release_install_dir_impl() {
+  local dir="$1" entry name known=0 anchors=0
+
+  [[ -d "$dir" && ! -e "$dir/.git" && ! -L "$dir/.git" ]] || return 1
+  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    name="${entry##*/}"
+    case "$name" in
+      shdeps | shdeps.sh | install.sh | .shdeps-install.json | .shdeps-install-owner)
+        # Core anchors: aux-only directories are never claimed, and a
+        # symlinked core entry is foreign until proven otherwise.
+        [[ -f "$entry" && ! -L "$entry" ]] || return 1
+        anchors=$((anchors + 1))
+        known=$((known + 1))
+        ;;
+      README.md | LICENSE)
+        [[ -f "$entry" && ! -L "$entry" ]] || return 1
+        known=$((known + 1))
+        ;;
+      man | completions | lua)
+        [[ -d "$entry" && ! -L "$entry" ]] || return 1
+        known=$((known + 1))
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  done
+  [[ "$known" -ge 3 && "$anchors" -ge 2 ]] || return 1
+  for name in shdeps shdeps.sh install.sh .shdeps-install.json; do
+    if [[ -e "$dir/$name" || -L "$dir/$name" ]]; then
+      [[ -f "$dir/$name" ]] || return 1
+    fi
+  done
+  if [[ -f "$dir/.shdeps-install.json" && -s "$dir/.shdeps-install.json" ]] &&
+    grep -q '"method"[[:space:]]*:[[:space:]]*"[^"]*"' \
+      "$dir/.shdeps-install.json" 2>/dev/null &&
+    ! grep -q '"method"[[:space:]]*:[[:space:]]*"release"' \
+      "$dir/.shdeps-install.json" 2>/dev/null; then
+    # Readable metadata naming a non-release method is proof this tree is
+    # not ours to replace, however incomplete its payload looks.
+    return 1
+  fi
+  if _is_bundle_dir "$dir"; then
+    return 1
+  fi
+  return 0
+}
+
+# The scan enumerates with globs in a script sourced into arbitrary
+# callers: inherited failglob/dotglob/GLOBIGNORE must not change which
+# entries are seen. Normalize options in a subshell so caller state is
+# never mutated.
+_is_damaged_release_install_dir() {
+  (
+    shopt -u failglob dotglob nocasematch 2>/dev/null || true
+    set +f
+    shopt -s nullglob 2>/dev/null || true
+    unset GLOBIGNORE
+    _is_damaged_release_install_dir_impl "$@"
+  )
+}
+
+# Core payload broken means the tree cannot service the wrapper at all;
+# metadata/installer-only damage leaves a working install that repair
+# must not hard-fail offline.
+_release_core_payload_broken() {
+  local dir="$1"
+  [[ ! -x "$dir/shdeps" || ! -s "$dir/shdeps" || ! -s "$dir/shdeps.sh" ]]
+}
+
+# Portable durability sync for staged trees. Shell has no per-file fsync,
+# and no interpreter can be assumed at bootstrap, so the staged candidate
+# binary syncs its own tree through a capability-gated __api command.
+# Only a clean unknown-capability miss (exit 1, pre-capability archive)
+# falls back to a global sync; exec failures and signals abort, because
+# activating through them would mask a broken candidate. No sync at all
+# is a hard error rather than silent undurable activation.
+_fsync_with_candidate() {
+  local binary="$1" command="$2" path="$3" rc=0
+
+  if [[ -x "$binary" ]]; then
+    _install_run "$binary" __api capability durable-tree-sync-v1 >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      _install_run "$binary" __api "$command" "$path"
+      return $?
+    fi
+    if [[ "$rc" -ne 1 ]]; then
+      _error "staged shdeps binary failed capability probe (status $rc)"
+      return "$rc"
+    fi
+  fi
+  if command -v sync >/dev/null 2>&1; then
+    _install_run sync
+    return $?
+  fi
+  _error "no durability sync available for staged shdeps bundle"
+  return 1
+}
+
+_fsync_tree() {
+  _fsync_with_candidate "$1/shdeps" fsync-tree "$1"
+}
+
+_fsync_parent_dir() {
+  local dir="$1" parent
+  parent=$(dirname "$dir")
+  _fsync_with_candidate "$dir/shdeps" fsync-dir "$parent"
 }
 
 _release_binary_supports_wrapper_abi() {
@@ -352,6 +488,21 @@ _release_binary_supports_wrapper_abi() {
 _repair_release_if_needed() {
   local dir="$1" rc=0
 
+  if _is_damaged_release_install_dir "$dir"; then
+    # Data-loss damage. Repair is mandatory only when the core payload
+    # cannot service the wrapper; metadata/installer-only damage leaves
+    # a working install, so a failed download must not break bootstrap
+    # offline.
+    _install_release >/dev/null 2>&1 || rc=$?
+    if _install_status_requires_propagation "$rc"; then
+      _install_report_propagation_message
+      return "$rc"
+    fi
+    if [[ "$rc" -ne 0 ]] && _release_core_payload_broken "$dir"; then
+      return 1
+    fi
+    return 0
+  fi
   _is_release_install_dir "$dir" || return 0
   if ! _release_binary_supports_wrapper_abi "$dir"; then
     # Unlike a normal forced freshness check, this archive cannot service the
@@ -947,8 +1098,21 @@ _install_directory_identity() {
   [[ -n "$identity" ]] || return 1
   if [[ -n "$expected_token" || -e "$marker" || -L "$marker" ]]; then
     [[ -f "$marker" && ! -L "$marker" ]] || return 1
-    IFS= read -r owner_token <"$marker" || return 1
-    [[ -n "$owner_token" && "$owner_token" != *:* ]] || return 1
+    if ! IFS= read -r owner_token <"$marker" ||
+      [[ -z "$owner_token" || "$owner_token" == *:* ]]; then
+      # A zero/partial owner marker is the same crash data loss the
+      # damaged-tree predicate claims: fall back to device:inode
+      # identity for claimed or complete release trees only, so
+      # repair/reinstall can move it
+      # aside instead of refusing forever. Normal trees stay strict.
+      if [[ -z "$expected_token" ]] &&
+        { _is_damaged_release_install_dir "$path" ||
+          { _is_release_install_dir "$path" && _is_bundle_dir "$path"; }; }; then
+        printf '%s\n' "$identity"
+        return 0
+      fi
+      return 1
+    fi
     [[ -z "$expected_token" || "$owner_token" == "$expected_token" ]] || return 1
     identity="$identity:$owner_token"
   fi
@@ -1331,7 +1495,14 @@ _install_transaction_cleanup() {
 
   case "$_shdeps_tx_state" in
     ACTIVE)
-      if [[ "$_shdeps_tx_backup_owned" -eq 1 ]] &&
+      if [[ "${_shdeps_tx_parent_sync_failed:-0}" -eq 1 &&
+        "$_shdeps_tx_backup_owned" -eq 1 ]]; then
+        # The rename into the live path is not known durable, so the
+        # backup is still the only guaranteed copy; retain it for manual
+        # recovery instead of completing the transaction.
+        _error "shdeps install parent sync failed; recoverable backup retained at $_shdeps_tx_backup"
+        failed=1
+      elif [[ "$_shdeps_tx_backup_owned" -eq 1 ]] &&
         ! _install_transaction_remove_owned "$_shdeps_tx_backup" "superseded shdeps backup" "$_shdeps_tx_old_identity"; then
         failed=1
       else
@@ -1512,6 +1683,7 @@ _install_transaction() {
   local _shdeps_tx_staging_owned=0 _shdeps_tx_backup_owned=0
   local _shdeps_tx_backup_unverified=0
   local _shdeps_tx_release_owned=0 _shdeps_tx_committed=0
+  local _shdeps_tx_parent_sync_failed=0
   local _shdeps_tx_unresolved_quarantine=""
   local _shdeps_tx_unresolved_quarantine_identity=""
   local _shdeps_tx_saved_hup _shdeps_tx_saved_int _shdeps_tx_saved_term
@@ -1583,7 +1755,8 @@ _install_bundle_core() {
       if ! _release_can_replace_source_checkout "$SHDEPS_DIR"; then
         return 1
       fi
-    elif ! _is_release_install_dir "$SHDEPS_DIR"; then
+    elif ! _is_release_install_dir "$SHDEPS_DIR" &&
+      ! _is_damaged_release_install_dir "$SHDEPS_DIR"; then
       _error "$SHDEPS_DIR exists but is not a shdeps release install"
       return 1
     fi
@@ -1655,6 +1828,14 @@ _install_bundle_core() {
     _error "staged shdeps bundle is incomplete"
     return 1
   fi
+  # Sync staged payload data before any rename: rename orders visibility,
+  # not durability, and activating unsynced data is how a crash resurrects
+  # the live tree with zero-byte files. Failure aborts with the previous
+  # install untouched.
+  if ! _fsync_tree "$_shdeps_tx_staging"; then
+    _error "failed to sync staged shdeps bundle to storage"
+    return 1
+  fi
 
   if [[ -e "$SHDEPS_DIR" || -L "$SHDEPS_DIR" ]]; then
     if [[ -e "$_shdeps_tx_backup" || -L "$_shdeps_tx_backup" ]]; then
@@ -1713,6 +1894,24 @@ _install_bundle_core() {
     return 1
   fi
 
+  # The rename must be durable before the backup is discarded; until the
+  # parent sync succeeds the backup is the only guaranteed copy.
+  rc=0
+  _fsync_parent_dir "$SHDEPS_DIR" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    # Every parent-sync failure, latched signal or child death alike,
+    # leaves the rename not known durable: retain the backup through
+    # cleanup (surfacing 125) rather than discarding the only
+    # guaranteed copy.
+    if [[ "$_shdeps_tx_backup_owned" -eq 1 ]]; then
+      _shdeps_tx_parent_sync_failed=1
+    fi
+    if [[ "$rc" -gt 128 ]]; then
+      return "$rc"
+    fi
+    _error "shdeps payload committed but parent sync failed; rerun the installer"
+    return 1
+  fi
   if [[ "$_shdeps_tx_backup_owned" -eq 1 ]]; then
     _install_transaction_remove_owned "$_shdeps_tx_backup" "superseded shdeps backup" "$_shdeps_tx_old_identity" normal || return 1
     _shdeps_tx_backup_owned=0
@@ -1779,7 +1978,8 @@ _cleanup_installed_state_for_source_checkout() {
   # they are the old fleet-managed clone shape that should not linger after a
   # real dev clone takes over. Dirty or foreign checkouts are preserved because
   # they might be someone else's work.
-  if _is_release_install_dir "$SHDEPS_DIR"; then
+  if _is_release_install_dir "$SHDEPS_DIR" ||
+    _is_damaged_release_install_dir "$SHDEPS_DIR"; then
     cleanup=1
   elif [[ -d "$SHDEPS_DIR/.git" ]] &&
     _release_can_replace_source_checkout "$SHDEPS_DIR" >/dev/null 2>&1; then
@@ -2192,7 +2392,8 @@ _install() {
       _error "shdeps: update failed (git pull --ff-only failed)"
       return 1
     fi
-  elif _is_release_install_dir "$SHDEPS_DIR"; then
+  elif _is_release_install_dir "$SHDEPS_DIR" ||
+    _is_damaged_release_install_dir "$SHDEPS_DIR"; then
     # Direct source installs are explicit developer/source mode. If a managed
     # release payload is present, clean it before cloning the source install so
     # the selected implementation has a single owner on disk.

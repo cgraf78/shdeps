@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use crate::Result;
 use crate::archive;
 use crate::bin_link::{self, Link};
+use crate::durability;
 use crate::extras;
 use crate::link_state::{self, Kind};
 use crate::manifest;
@@ -83,6 +84,13 @@ fn marker_state(install_dir: &Path) -> Result<ArchiveState> {
         }
         Ok(_) => {
             let content = fs::read_to_string(&marker)?;
+            if content.is_empty() {
+                // A zero-byte marker is crash damage (data never reached
+                // disk), not an unknown layout: fall through to the
+                // legacy ownership proof so update can repair/reinstall
+                // instead of failing permanently.
+                return Ok(ArchiveState::None);
+            }
             if content != ARCHIVE_LAYOUT_CONTENT {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -359,9 +367,11 @@ pub(crate) fn repair_archive_marker(
 ) -> Result<ArchiveState> {
     let marker = archive_layout_path(install_base, name);
     let archive = archive_state(state_dir, install_base, public, name)?;
-    if archive == ArchiveState::Proven
-        && fs::symlink_metadata(&marker).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-    {
+    let marker_missing_or_zero = match fs::symlink_metadata(&marker) {
+        Ok(metadata) => metadata.len() == 0,
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    };
+    if archive == ArchiveState::Proven && marker_missing_or_zero {
         // This runs only from `update`, never status or prune. Keeping the
         // backfill on the mutating path avoids surprising writes from read-only
         // diagnostics while making subsequent cleanup unambiguous.
@@ -619,6 +629,13 @@ fn installed_payload(install_base: &Path, name: &str, public: &Path, cmd: &str) 
 
 /// Installs a raw standalone release binary to an exact caller-owned path.
 pub(crate) fn install_plain_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("release asset for {} is empty", target.display()),
+        )
+        .into());
+    }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -626,6 +643,10 @@ pub(crate) fn install_plain_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
 
     fs::write(&tmp, bytes)?;
     make_executable(&tmp)?;
+    // Sync payload data before the rename can make it live; rename alone
+    // does not order durability and a crash could resurrect a zero-byte
+    // executable at the public path.
+    durability::sync_file(&tmp)?;
 
     // `github:release` is the historical exception to shdeps' normal "never
     // overwrite regular files in SHDEPS_BIN_DIR" rule. Bash downloads/moves the
@@ -633,6 +654,16 @@ pub(crate) fn install_plain_to(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
     // replacement behavior here and keep it isolated from the safer symlink
     // helpers used by repo, cargo, go, uv, and npm installs.
     fs::rename(&tmp, target)?;
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            durability::sync_dir(parent).map_err(|error| {
+                io::Error::other(format!(
+                    "installed {} but parent sync failed: {error}",
+                    target.display()
+                ))
+            })?;
+        }
+    }
     Ok(target.to_path_buf())
 }
 
@@ -832,6 +863,10 @@ fn install_archive(
         fs::create_dir_all(parent)?;
     }
 
+    // Sync the staged tree before activation: rename alone does not make
+    // payload data durable, and a crash in that window resurrects
+    // zero-byte files. Failure leaves the previous install untouched.
+    durability::sync_tree(&content_root)?;
     // See `switch_root` for the backup/exchange/rollback contract.
     let parked = switch_root(&content_root, &install_dir, public, &relative_binary)?;
     let source = install_dir.join(relative_binary);
@@ -863,6 +898,22 @@ fn install_archive(
             }
         }
         return Err(link);
+    }
+    // The rename must be durable before the parked previous root is
+    // discarded; it is the only guaranteed copy until then.
+    if let Some(parent) = install_dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            durability::sync_dir(parent).map_err(|error| {
+                io::Error::other(format!(
+                    "archive root {} committed but parent sync failed: {error}; previous root retained at {}",
+                    install_dir.display(),
+                    parked.as_ref().map_or_else(
+                        || "<none>".to_owned(),
+                        |path| path.display().to_string()
+                    )
+                ))
+            })?;
+        }
     }
     if let Some(parked) = &parked {
         // The root and its public command are now committed. Backup cleanup is
@@ -1123,7 +1174,7 @@ fn link_archive_bins(
     let mut sources = Vec::new();
     for entry in entries {
         let path = entry?.path();
-        if !process::executable_path(&path) {
+        if !process::executable_path(&path) || !nonempty_file(&path) {
             continue;
         }
         let Some(cmd) = path.file_name().and_then(|name| name.to_str()) else {
@@ -1260,6 +1311,12 @@ fn content_root(extract_dir: &Path) -> Result<PathBuf> {
     Ok(extract_dir.to_path_buf())
 }
 
+fn nonempty_file(path: &Path) -> bool {
+    // A zero-byte executable is data-loss damage, not a payload: treating
+    // it as the command would activate a tree that silently does nothing.
+    fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
 fn find_binary(root: &Path, cmd: &str, allow_non_executable_exact_binary: bool) -> Option<PathBuf> {
     let mut prefixed = None;
     let mut non_executable_exact = None;
@@ -1268,15 +1325,18 @@ fn find_binary(root: &Path, cmd: &str, allow_non_executable_exact_binary: bool) 
             continue;
         };
         if name == cmd {
-            if process::executable_path(&path) {
+            if process::executable_path(&path) && nonempty_file(&path) {
                 return Some(path);
             }
-            if allow_non_executable_exact_binary && non_executable_exact.is_none() {
+            if allow_non_executable_exact_binary
+                && nonempty_file(&path)
+                && non_executable_exact.is_none()
+            {
                 non_executable_exact = Some(path);
             }
             continue;
         }
-        if !process::executable_path(&path) {
+        if !process::executable_path(&path) || !nonempty_file(&path) {
             continue;
         }
         // Some projects ship platform-suffixed binaries inside a generic

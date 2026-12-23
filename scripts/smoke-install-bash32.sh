@@ -85,6 +85,7 @@ _lua_dir="$_tmp_root/out-lib/shdeps"
 mkdir -p \
   "$_release_dir" \
   "$_payload/lua/shdeps" \
+  "$_payload/man/man1" \
   "$_fakebin" \
   "$_installer_dir" \
   "$_bin_dir"
@@ -111,6 +112,7 @@ cp "$_repo_dir/install.sh" "$_payload/install.sh"
 cp "$_repo_dir/install.sh" "$_installer_dir/install.sh"
 cp "$_repo_dir/README.md" "$_payload/README.md"
 cp "$_repo_dir/LICENSE" "$_payload/LICENSE"
+cp "$_repo_dir/man/man1/shdeps.1" "$_payload/man/man1/shdeps.1"
 cp "$_repo_dir/lua/shdeps.lua" "$_payload/lua/shdeps.lua"
 cp "$_repo_dir/lua/shdeps/core.lua" "$_payload/lua/shdeps/core.lua"
 cp "$_repo_dir/lua/shdeps/bootstrap.lua" "$_payload/lua/shdeps/bootstrap.lua"

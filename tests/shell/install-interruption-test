@@ -54,10 +54,17 @@ SH
 _make_bundle() {
   local dir="$1" version="$2"
 
-  mkdir -p "$dir"
+  mkdir -p "$dir/man/man1" "$dir/lua/shdeps"
   _write_fake_shdeps "$dir/shdeps" "$version"
   cp "$SHDEPS_DIR/shdeps.sh" "$dir/shdeps.sh"
   cp "$SHDEPS_DIR/install.sh" "$dir/install.sh"
+  # Complete bundle shape: _is_bundle_dir requires the aux payload too.
+  printf 'readme\n' >"$dir/README.md"
+  printf 'license\n' >"$dir/LICENSE"
+  printf 'man\n' >"$dir/man/man1/shdeps.1"
+  printf 'lua\n' >"$dir/lua/shdeps.lua"
+  printf 'lua\n' >"$dir/lua/shdeps/core.lua"
+  printf 'lua\n' >"$dir/lua/shdeps/bootstrap.lua"
   cat >"$dir/.shdeps-install.json" <<JSON
 {"schema":1,"method":"release","artifact_platform":"test","version":"$version","tag":"$version","commit":"abcdef123456","repo":"cgraf78/shdeps"}
 JSON
