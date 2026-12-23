@@ -1689,16 +1689,12 @@ impl OwnedChild {
                         format!("reaping retained subprocess descendants failed: {error}"),
                     )
                 })?;
-                // A missed deadline here fails the run, so this one-shot sweep
-                // gets the cleanup snapshot budget rather than the TERM grace.
-                reap_unobserved_adopted_zombies(Instant::now() + CLEANUP_SNAPSHOT_BUDGET).map_err(
-                    |error| {
-                        std::io::Error::new(
-                            error.kind(),
-                            format!("reaping adopted subprocess descendants failed: {error}"),
-                        )
-                    },
-                )?;
+                reap_unobserved_adopted_zombies().map_err(|error| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!("reaping adopted subprocess descendants failed: {error}"),
+                    )
+                })?;
             }
             if received_signal().is_some() {
                 #[cfg(unix)]
@@ -2549,11 +2545,7 @@ fn stop_boundary(
     retain_terminal_restore(&mut first_error, foreground, boundary);
     reap_members(boundary)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    retain_first_error(
-        &mut first_error,
-        // One-shot and final, like the sweep after a normal wait.
-        reap_unobserved_adopted_zombies(Instant::now() + CLEANUP_SNAPSHOT_BUDGET),
-    );
+    retain_first_error(&mut first_error, reap_unobserved_adopted_zombies());
     if let Some(error) = first_error {
         return Err(error);
     }
@@ -6112,14 +6104,25 @@ fn reap_pending_members() -> std::io::Result<()> {
     )
 }
 
+/// Reaps adopted zombies that no boundary observed, sharing sweeps between
+/// concurrent callers.
+///
+/// Every caller's own command has already finished, so a slow host must not
+/// turn this housekeeping into that command's failure. The time budget
+/// therefore belongs to a sweep and starts with it: a caller that arrives
+/// while another sweep runs has to wait for two of them, and a budget counted
+/// from its arrival would expire although both sweeps are healthy.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn reap_unobserved_adopted_zombies(deadline: Instant) -> std::io::Result<()> {
+fn reap_unobserved_adopted_zombies() -> std::io::Result<()> {
     if !descendant_adoption_enabled()? {
         return Ok(());
     }
     ADOPTED_REAP_COORDINATOR
         .get_or_init(AdoptedReapCoordinator::default)
-        .run_with(deadline, reap_unobserved_adopted_zombies_once)
+        .sweep(
+            |attempt| escalating_budget(LEADER_EXIT_SNAPSHOT_BUDGET, attempt),
+            reap_unobserved_adopted_zombies_once,
+        )
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -6148,29 +6151,29 @@ impl SharedReapError {
 struct AdoptedReapState {
     completed: u64,
     running: bool,
-    requested: u64,
     waiters: BTreeMap<u64, usize>,
-    deadlines: BTreeMap<u64, Instant>,
     results: BTreeMap<u64, Result<(), SharedReapError>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl AdoptedReapState {
-    fn remove_waiter(&mut self, generation: u64) {
+    /// Takes one waiter's share of a completed generation's result; the last
+    /// waiter removes it.
+    fn take_result(&mut self, generation: u64) -> Result<(), SharedReapError> {
+        let result = self.results.get(&generation).cloned().unwrap_or_else(|| {
+            Err(SharedReapError {
+                kind: std::io::ErrorKind::Other,
+                message: "adopted subprocess reaper lost a completed result".to_owned(),
+            })
+        });
         if let Some(waiters) = self.waiters.get_mut(&generation) {
             *waiters -= 1;
             if *waiters == 0 {
                 self.waiters.remove(&generation);
-                self.deadlines.remove(&generation);
                 self.results.remove(&generation);
             }
         }
-        self.requested = self
-            .waiters
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(self.completed);
+        result
     }
 }
 
@@ -6183,90 +6186,97 @@ struct AdoptedReapCoordinator {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl AdoptedReapCoordinator {
+    /// Runs or joins a sweep that begins after this call.
+    ///
+    /// Without CONFIG_PROC_CHILDREN one sweep walks the whole process table,
+    /// so it gets the same escalating attempts as the other proofs that follow
+    /// a reaped leader. A pending signal does not cut them short: other
+    /// callers share the result, and a cleanup that is stopping its tree would
+    /// report a failure for it.
+    fn sweep(
+        &self,
+        budget: impl Fn(u32) -> Duration,
+        once: impl FnMut(Instant) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.run_with(|| with_leader_exit_attempts_using(budget, false, once))
+    }
+
     // Requests a sweep that begins after this call. Requests arriving during
     // one sweep share its immediately following generation, so high fan-out
     // child completion cannot serialize one global scan per worker.
-    fn run_with(
-        &self,
-        deadline: Instant,
-        mut sweep: impl FnMut(Instant) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        let target = {
-            let mut state = lock_until(&self.state, deadline).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "adopted subprocess reaper coordination deadline expired",
-                )
-            })?;
-            let target = state.completed + if state.running { 2 } else { 1 };
-            state.requested = state.requested.max(target);
-            *state.waiters.entry(target).or_default() += 1;
-            state
-                .deadlines
-                .entry(target)
-                .and_modify(|current| *current = (*current).max(deadline))
-                .or_insert(deadline);
-            target
-        };
+    //
+    // A request has no deadline of its own: `sweep` must bound itself, and
+    // every sweep a request waits for publishes a result, even if it panics.
+    // A request therefore waits for at most the running sweep and the next.
+    fn run_with(&self, sweep: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        let mut sweep = Some(sweep);
+        let mut state = self.lock();
+        let target = state.completed + if state.running { 2 } else { 1 };
+        *state.waiters.entry(target).or_default() += 1;
 
-        loop {
-            let mut state = lock_until(&self.state, deadline).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "adopted subprocess reaper coordination deadline expired",
-                )
-            })?;
-            if state.completed >= target {
-                let result = state.results.get(&target).cloned().unwrap_or_else(|| {
-                    Err(SharedReapError {
-                        kind: std::io::ErrorKind::Other,
-                        message: "adopted subprocess reaper lost a completed result".to_owned(),
-                    })
-                });
-                state.remove_waiter(target);
-                return result.map_err(SharedReapError::into_error);
-            }
-
-            if !state.running && state.completed < state.requested {
-                let generation = state.completed + 1;
-                let sweep_deadline = state
-                    .deadlines
-                    .get(&generation)
-                    .copied()
-                    .unwrap_or(deadline);
-                state.running = true;
-                drop(state);
-
-                let result = sweep(sweep_deadline).map_err(SharedReapError::capture);
-                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-                state.completed = generation;
-                state.results.insert(generation, result);
-                state.running = false;
-                self.changed.notify_all();
+        while state.completed < target {
+            if state.running {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|error| error.into_inner());
                 continue;
             }
-
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                state.remove_waiter(target);
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "adopted subprocess reaper coordination deadline expired",
-                ));
-            }
-            let (next, timeout) = self
-                .changed
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(|error| error.into_inner());
-            state = next;
-            if timeout.timed_out() && state.completed < target {
-                state.remove_waiter(target);
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "adopted subprocess reaper coordination deadline expired",
-                ));
-            }
+            // Only the target generation can be due here: the one before it
+            // was already running when this request arrived.
+            let sweep = sweep.take().expect("one request drives one sweep");
+            state.running = true;
+            drop(state);
+            let mut running = RunningAdoptedSweep {
+                coordinator: self,
+                result: None,
+            };
+            running.result = Some(sweep().map_err(SharedReapError::capture));
+            drop(running);
+            state = self.lock();
         }
+        state
+            .take_result(target)
+            .map_err(SharedReapError::into_error)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AdoptedReapState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// Publishes the running sweep's result when dropped. A worker's panic is
+/// caught by the job pool, so an unpublished generation would leave every
+/// other waiting worker, and with them the pool, blocked forever.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+struct RunningAdoptedSweep<'a> {
+    coordinator: &'a AdoptedReapCoordinator,
+    /// Stays `None` when the sweep unwinds.
+    result: Option<Result<(), SharedReapError>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Drop for RunningAdoptedSweep<'_> {
+    fn drop(&mut self) {
+        let mut state = self.coordinator.lock();
+        state.completed += 1;
+        let generation = state.completed;
+        let result = self.result.take();
+        let panicked = result.is_none();
+        let result = result.unwrap_or_else(|| {
+            Err(SharedReapError {
+                kind: std::io::ErrorKind::Other,
+                message: "adopted subprocess sweep panicked".to_owned(),
+            })
+        });
+        state.results.insert(generation, result);
+        state.running = false;
+        if panicked {
+            // The unwinding request never collects its own share.
+            let _ = state.take_result(generation);
+        }
+        drop(state);
+        self.coordinator.changed.notify_all();
     }
 }
 
@@ -7908,7 +7918,7 @@ sys.exit(0)
             let sweeps = Arc::clone(&sweeps);
             workers.push(std::thread::spawn(move || {
                 start.wait();
-                coordinator.run_with(Instant::now() + Duration::from_secs(2), |_| {
+                coordinator.run_with(|| {
                     let sweep = sweeps.fetch_add(1, Ordering::SeqCst);
                     if sweep == 0 {
                         let deadline = Instant::now() + Duration::from_secs(1);
@@ -7943,6 +7953,166 @@ sys.exit(0)
             sweeps.load(Ordering::SeqCst),
             2,
             "requests that arrive during one sweep must share one fresh follow-up sweep"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // A registered request for sweep 1 also proves that sweep 1 is running:
+    // both change under one lock.
+    fn wait_for_adopted_reap_requests(
+        coordinator: &super::AdoptedReapCoordinator,
+        generation: u64,
+        count: usize,
+    ) {
+        let started = Instant::now();
+        while coordinator.lock().waiters.get(&generation) != Some(&count) {
+            assert!(
+                started.elapsed() < FIXTURE_READY_TIMEOUT,
+                "{count} requests never registered for sweep {generation}: {:?}",
+                coordinator.lock().waiters
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn adopted_reap_request_outlasts_two_sweeps_that_overrun_their_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // A zero budget makes every attempt a late one without real waiting,
+        // like a process-table walk on a host that is busy or short of memory.
+        let coordinator = super::AdoptedReapCoordinator::default();
+        let attempts = AtomicUsize::new(0);
+        let slow_sweep = || {
+            let mut attempt = 0;
+            let attempts = &attempts;
+            move |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                attempt += 1;
+                if attempt < super::LEADER_EXIT_SNAPSHOT_ATTEMPTS {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                Ok(())
+            }
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                let mut slow = slow_sweep();
+                coordinator.sweep(
+                    |_| Duration::ZERO,
+                    |deadline| {
+                        // The late requests arrive while this sweep runs, so
+                        // they wait for the rest of it and all of the next.
+                        wait_for_adopted_reap_requests(&coordinator, 2, 2);
+                        slow(deadline)
+                    },
+                )
+            });
+            wait_for_adopted_reap_requests(&coordinator, 1, 1);
+            let late = [(); 2]
+                .map(|()| scope.spawn(|| coordinator.sweep(|_| Duration::ZERO, slow_sweep())));
+            first.join().unwrap().expect("a slow sweep must succeed");
+            for request in late {
+                request
+                    .join()
+                    .unwrap()
+                    .expect("two slow sweeps must not fail a request that waits for both");
+            }
+        });
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2 * super::LEADER_EXIT_SNAPSHOT_ATTEMPTS as usize,
+            "both late requests must share one sweep"
+        );
+        let state = coordinator.lock();
+        assert!(state.waiters.is_empty() && state.results.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn failed_adopted_reap_sweep_reaches_every_request_of_its_generation_only() {
+        let coordinator = super::AdoptedReapCoordinator::default();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                coordinator.run_with(|| {
+                    wait_for_adopted_reap_requests(&coordinator, 2, 2);
+                    Ok(())
+                })
+            });
+            wait_for_adopted_reap_requests(&coordinator, 1, 1);
+            let failing = [(); 2].map(|()| {
+                scope.spawn(|| {
+                    coordinator.run_with(|| {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "process discovery deadline expired",
+                        ))
+                    })
+                })
+            });
+            first.join().unwrap().unwrap();
+            for request in failing {
+                let error = request.join().unwrap().unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+                assert_eq!(error.to_string(), "process discovery deadline expired");
+            }
+        });
+        coordinator
+            .run_with(|| Ok(()))
+            .expect("a failed sweep must not fail the next one");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn panicking_adopted_reap_sweep_does_not_block_waiting_requests() {
+        // Detached threads and a bounded receive: a request that is never
+        // woken must fail this test, not hang it.
+        let coordinator = std::sync::Arc::new(super::AdoptedReapCoordinator::default());
+        let panicking = std::thread::spawn({
+            let coordinator = std::sync::Arc::clone(&coordinator);
+            move || {
+                coordinator.run_with(|| {
+                    wait_for_adopted_reap_requests(&coordinator, 2, 1);
+                    panic!("injected sweep panic");
+                })
+            }
+        });
+        wait_for_adopted_reap_requests(&coordinator, 1, 1);
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let coordinator = std::sync::Arc::clone(&coordinator);
+            move || {
+                let _ = finished_tx.send(coordinator.run_with(|| Ok(())));
+            }
+        });
+        finished_rx
+            .recv_timeout(FIXTURE_READY_TIMEOUT)
+            .expect("a panicked sweep must not leave a request waiting")
+            .expect("the waiting request must run its own sweep");
+        assert!(panicking.join().is_err());
+        let state = coordinator.lock();
+        assert!(state.waiters.is_empty() && state.results.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn adopted_reap_sweep_behind_a_stuck_spawn_fails_after_its_last_attempt() {
+        let _stuck_spawn = super::test_spawn_guard().unwrap();
+        let mut attempts = 0;
+        let error = super::AdoptedReapCoordinator::default()
+            .sweep(
+                |_| Duration::ZERO,
+                |deadline| {
+                    attempts += 1;
+                    super::reap_unobserved_adopted_zombies_once(deadline)
+                },
+            )
+            .unwrap_err();
+        assert_eq!(attempts, super::LEADER_EXIT_SNAPSHOT_ATTEMPTS);
+        assert_eq!(
+            error.to_string(),
+            "owned subprocess registry deadline expired"
         );
     }
 
