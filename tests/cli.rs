@@ -5131,6 +5131,101 @@ install() {
 }
 
 #[test]
+fn timed_out_install_fails_only_its_own_dependency() {
+    let fixture = Fixture::new("custom-hook-timeout-isolated");
+    fixture.write(
+        "conf/deps.conf",
+        "before custom\nslow custom\nzlast custom\n",
+    );
+    for name in ["before", "zlast"] {
+        fixture.write(
+            format!("conf/hooks.d/{name}.sh"),
+            &format!(
+                "exists() {{ return 1; }}\ninstall() {{ :; }}\npost() {{ : >\"$SHDEPS_STATE_DIR/{name}-posted\"; }}\n"
+            ),
+        );
+    }
+    fixture.write(
+        "conf/hooks.d/slow.sh",
+        "exists() { return 1; }\ninstall() { /bin/sleep 300; }\npost() { : >\"$SHDEPS_STATE_DIR/slow-posted\"; }\n",
+    );
+
+    let output = run(fixture
+        .command(["update"])
+        .env("SHDEPS_HOOK_TIMEOUT_SECS", "1"));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(
+        shown
+            .lines()
+            .any(|line| line.contains("slow") && line.contains("hook timed out after 1s")),
+        "{shown}"
+    );
+    assert!(fixture.dir.join("state/before-posted").is_file());
+    assert!(fixture.dir.join("state/zlast-posted").is_file());
+    let manifest = fs::read_to_string(fixture.dir.join("state/manifest")).unwrap();
+    assert!(!manifest.contains("slow|"), "{manifest}");
+    assert!(manifest.contains("zlast|"), "{manifest}");
+}
+
+#[test]
+fn timed_out_post_is_named_and_retried_without_stopping_the_others() {
+    let fixture = Fixture::new("post-hook-timeout-isolated");
+    fixture.write("conf/deps.conf", "slow custom\nzlast custom\n");
+    fixture.write(
+        "conf/hooks.d/slow.sh",
+        "exists() { return 1; }\ninstall() { :; }\npost() { /bin/sleep 300; }\n",
+    );
+    fixture.write(
+        "conf/hooks.d/zlast.sh",
+        "exists() { return 1; }\ninstall() { :; }\npost() { : >\"$SHDEPS_STATE_DIR/zlast-posted\"; }\n",
+    );
+
+    let output = run(fixture
+        .command(["update"])
+        .env("SHDEPS_HOOK_TIMEOUT_SECS", "1"));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(
+        shown
+            .lines()
+            .any(|line| line.contains("slow") && line.contains("hook timed out after 1s")),
+        "{shown}"
+    );
+    assert!(fixture.dir.join("state/zlast-posted").is_file());
+    assert!(fixture.dir.join("state/.pending-posts/slow").is_file());
+    assert!(!fixture.dir.join("state/.pending-posts/zlast").exists());
+}
+
+#[test]
+fn timed_out_uninstall_is_kept_and_prune_continues() {
+    let fixture = Fixture::new("uninstall-hook-timeout-isolated");
+    fixture.write("conf/deps.conf", "");
+    fixture.write("state/manifest", "slow|custom|slow|\nzlast|custom|zlast|\n");
+    fixture.write("conf/hooks.d/slow.sh", "uninstall() { /bin/sleep 300; }\n");
+    fixture.write(
+        "conf/hooks.d/zlast.sh",
+        "uninstall() { : >\"$SHDEPS_STATE_DIR/zlast-removed\"; }\n",
+    );
+
+    let output = run(fixture
+        .command(["prune", "-y"])
+        .env("SHDEPS_HOOK_TIMEOUT_SECS", "1"));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("slow uninstall hook failed — kept for the next prune"),
+        "{output:?}"
+    );
+    assert!(fixture.dir.join("state/zlast-removed").is_file());
+    let manifest = fs::read_to_string(fixture.dir.join("state/manifest")).unwrap();
+    assert!(manifest.contains("slow|"), "{manifest}");
+    assert!(!manifest.contains("zlast|"), "{manifest}");
+}
+
+#[test]
 fn custom_hook_timeout_still_kills_its_detached_grandchild() {
     let fixture = Fixture::new("custom-hook-timeout-grandchild");
     fixture.write("conf/deps.conf", "tool custom\n");

@@ -78,6 +78,17 @@ struct HookOutput {
     sudo_unavailable: bool,
 }
 
+/// How a mutating hook ended.
+///
+/// A timeout is that one hook's failure. Returned as an error it would end the
+/// whole command: later dependencies and every other `post` would not run, and
+/// nothing would name the hook that was slow. An error still ends the command,
+/// for example when a leftover process of the hook could not be ruled out.
+enum HookRun<T> {
+    Finished(T),
+    TimedOut { detail: String },
+}
+
 #[derive(Clone, Copy)]
 enum HookIsolation {
     DetachedSession,
@@ -171,14 +182,17 @@ fn run_hook_command(
     command: Command,
     isolation: HookIsolation,
 ) -> io::Result<std::process::Output> {
-    run_hook_command_with(command, isolation, SignalPolicy::Fail)
+    match run_hook_command_with(command, isolation, SignalPolicy::Fail)? {
+        HookRun::Finished(output) => Ok(output),
+        HookRun::TimedOut { detail } => Err(io::Error::new(io::ErrorKind::TimedOut, detail)),
+    }
 }
 
 fn run_hook_command_with(
     mut command: Command,
     isolation: HookIsolation,
     signal_policy: SignalPolicy,
-) -> io::Result<std::process::Output> {
+) -> io::Result<HookRun<std::process::Output>> {
     let timeout = hook_timeout();
     let max_bytes = hook_max_bytes();
 
@@ -270,17 +284,19 @@ fn run_hook_command_with(
     // hit the deadline. Its cached status cannot turn that timeout into a
     // successful hook completion.
     if timed_out {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "hook timed out"));
+        return Ok(HookRun::TimedOut {
+            detail: format!("hook timed out after {}s", timeout.as_secs()),
+        });
     }
     let completed = signal_policy == SignalPolicy::ReportSuccess && status.success();
     if !completed && (interrupted || cancellation::received_signal().is_some()) {
         return Err(io::Error::other("interrupted by signal"));
     }
-    Ok(std::process::Output {
+    Ok(HookRun::Finished(std::process::Output {
         status,
         stdout,
         stderr,
-    })
+    }))
 }
 
 fn run_mutating_hook_command(
@@ -288,18 +304,21 @@ fn run_mutating_hook_command(
     state_dir: &Path,
     isolation: HookIsolation,
     signal_policy: SignalPolicy,
-) -> io::Result<HookOutput> {
+) -> io::Result<HookRun<HookOutput>> {
     let mut request = SudoRequest::new(state_dir)?;
     request.apply(&mut command);
-    let output = run_hook_command_with(command, isolation, signal_policy)?;
+    let output = match run_hook_command_with(command, isolation, signal_policy)? {
+        HookRun::Finished(output) => output,
+        HookRun::TimedOut { detail } => return Ok(HookRun::TimedOut { detail }),
+    };
     let sudo_requested =
         output.status.code() == Some(SUDO_REQUEST_EXIT_CODE) && request.requested();
     let sudo_unavailable = !output.status.success() && request.unavailable();
-    Ok(HookOutput {
+    Ok(HookRun::Finished(HookOutput {
         output,
         sudo_requested,
         sudo_unavailable,
-    })
+    }))
 }
 
 /// Signals that a detached mutating hook needs its parent to authenticate sudo.
@@ -901,12 +920,15 @@ impl BashCustomProbe {
         // Prune records a successful uninstall durably before it honors a
         // signal; losing that fact would make the next prune rerun a
         // one-shot hook (see `prune_journal`).
-        let output = run_mutating_hook_command(
+        let HookRun::Finished(output) = run_mutating_hook_command(
             command,
             &roots.state_dir,
             isolation,
             SignalPolicy::ReportSuccess,
-        )?;
+        )?
+        else {
+            return Ok(Uninstall::Failed);
+        };
 
         if output.sudo_requested {
             return Ok(Uninstall::SudoRequired);
@@ -972,8 +994,15 @@ impl BashCustomProbe {
         let mut command = self.command(INSTALL_SCRIPT, name, &hook);
         command.arg(if reinstall { "1" } else { "0" });
         apply_hook_env(&mut command, roots, name, "install", self, txn);
-        let output =
-            run_mutating_hook_command(command, &roots.state_dir, isolation, SignalPolicy::Fail)?;
+        let output = match run_mutating_hook_command(
+            command,
+            &roots.state_dir,
+            isolation,
+            SignalPolicy::Fail,
+        )? {
+            HookRun::Finished(output) => output,
+            HookRun::TimedOut { detail } => return Ok(Install::Failed { detail }),
+        };
 
         if output.sudo_requested {
             return Ok(Install::SudoRequired);
@@ -1031,8 +1060,15 @@ impl BashCustomProbe {
 
         let mut command = self.command(POST_SCRIPT, name, &hook);
         apply_hook_env(&mut command, roots, name, "post", self, txn);
-        let output =
-            run_mutating_hook_command(command, &roots.state_dir, isolation, SignalPolicy::Fail)?;
+        let output = match run_mutating_hook_command(
+            command,
+            &roots.state_dir,
+            isolation,
+            SignalPolicy::Fail,
+        )? {
+            HookRun::Finished(output) => output,
+            HookRun::TimedOut { detail } => return Ok(Post::Failed { detail }),
+        };
 
         if output.sudo_requested {
             return Ok(Post::SudoRequired);
