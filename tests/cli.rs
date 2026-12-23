@@ -3750,6 +3750,42 @@ fn update_requires_git_after_bare_github_resolves_to_repo() {
 }
 
 #[test]
+fn update_reads_the_github_token_file_for_every_github_method() {
+    for entry in ["owner/tool github tool", "owner/tool github:release tool"] {
+        let fixture = Fixture::new("update-token-file");
+        fixture.write("conf/deps.conf", &format!("{entry}\n"));
+        fixture.write("token", "file-token\n");
+        let bin = fixture.dir.join("token-path");
+        fs::create_dir_all(&bin).unwrap();
+        // curl gets its headers on standard input; keep what each call was sent.
+        fixture.write_executable(
+            "token-path/curl",
+            &format!(
+                "#!/bin/sh\n/bin/cat >>'{0}/curl.in'\nprintf '%s\\n' \"$*\" >>'{0}/curl.args'\nprintf '\\n403\\n'\nexit 22\n",
+                fixture.dir.display()
+            ),
+        );
+
+        let mut command = fixture.command(["update"]);
+        command
+            .env("PATH", &bin)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("SHDEPS_ALLOW_GH_AUTH_TOKEN")
+            .env("SHDEPS_GITHUB_TOKEN_FILE", fixture.dir.join("token"));
+        run(&mut command);
+
+        let sent = fs::read_to_string(fixture.dir.join("curl.in")).unwrap();
+        assert!(
+            sent.contains("Authorization: Bearer file-token"),
+            "{entry}: {sent}"
+        );
+        let arguments = fs::read_to_string(fixture.dir.join("curl.args")).unwrap();
+        assert!(!arguments.contains("file-token"), "{entry}: {arguments}");
+    }
+}
+
+#[test]
 fn update_warns_rate_limit_before_concrete_prerequisite_failure() {
     let fixture = Fixture::new("update-rate-limit-before-prereq");
     fixture.write("conf/deps.conf", "owner/tool github tool\n");
@@ -3764,6 +3800,7 @@ fn update_warns_rate_limit_before_concrete_prerequisite_failure() {
     command.env("PATH", &missing_path);
     command.env_remove("GH_TOKEN");
     command.env_remove("GITHUB_TOKEN");
+    command.env_remove("SHDEPS_GITHUB_TOKEN_FILE");
     command.env_remove("SHDEPS_ALLOW_GH_AUTH_TOKEN");
     let output = run(&mut command);
 
@@ -3809,6 +3846,7 @@ fn update_reports_rate_limited_release_check_as_warning() {
         )
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
+        .env_remove("SHDEPS_GITHUB_TOKEN_FILE")
         .env_remove("SHDEPS_ALLOW_GH_AUTH_TOKEN");
     let output = run(&mut command);
 

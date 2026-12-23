@@ -689,6 +689,16 @@ Maximum seconds a
 mutation or prune waits for the shared installer/shdeps checkout lock.
 Values must be nonnegative decimal integers of at most 9 digits.
 Default: 1800.
+.TP
+.B SHDEPS_GITHUB_TOKEN_FILE
+File whose first line is a GitHub token.
+Used when
+.B GH_TOKEN
+and
+.B GITHUB_TOKEN
+are unset, and read when shdeps needs it.
+A missing, unreadable, or empty file is skipped.
+Default: unset.
 .SH EXIT STATUS
 .TP
 .B 0

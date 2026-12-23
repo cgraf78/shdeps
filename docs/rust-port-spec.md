@@ -437,6 +437,7 @@ Runtime environment variables:
 | `SHDEPS_AUTO_EPEL` | `0` unless caller sets | dnf CRB/EPEL automation gate |
 | `GH_TOKEN` | unset | Preferred GitHub auth token for runtime GitHub API and asset calls |
 | `GITHUB_TOKEN` | unset | GitHub auth token fallback for runtime GitHub API and asset calls |
+| `SHDEPS_GITHUB_TOKEN_FILE` | unset | File whose first line is the GitHub auth token when neither variable is set |
 
 Dynamic repo override:
 
@@ -927,7 +928,8 @@ Behavior:
   structured warning in human and JSONL output; it MUST NOT be reported as
   current.
 - Runtime GitHub credential precedence is `GH_TOKEN`, then `GITHUB_TOKEN`, then
-  `gh auth token`.
+  the first line of the file named by `SHDEPS_GITHUB_TOKEN_FILE`, then
+  `gh auth token`. An unusable file MUST fall through, not fail the run.
 - `GH_TOKEN` support is a compatibility-safe expansion over the Bash reference.
   It lets CI and fleet bootstrap provide an explicit token without depending on
   the host's `gh` login state, while preserving public unauthenticated release
@@ -2245,7 +2247,7 @@ delta-regression tests.
 | ID | Delta | Why compatibility-safe | Regression test |
 | --- | --- | --- | --- |
 | Δ1 | Archive extraction rejects unsafe paths (`..`, absolute, symlink/hardlink traversal, backslash on Linux) | Normal safe archives still extract; only malformed ones are rejected | Five discrete fixture tests, one per attack vector |
-| Δ2 | Runtime GitHub credential precedence `GH_TOKEN` → `GITHUB_TOKEN` → `gh auth token` | Public unauthenticated path still works when no token is available | Public-asset download succeeds with no token; public-asset download succeeds with `GH_TOKEN` set (same asset selected) |
+| Δ2 | Runtime GitHub credential precedence `GH_TOKEN` → `GITHUB_TOKEN` → `SHDEPS_GITHUB_TOKEN_FILE` → `gh auth token` | Public unauthenticated path still works when no token is available | Public-asset download succeeds with no token; public-asset download succeeds with `GH_TOKEN` set (same asset selected) |
 | Δ3 | Authenticated asset download for `github:release` | Optional, only triggers when token present | Same as Δ2 |
 | Δ4 | Per-state-dir advisory lock for state mutations | Bash had no lock; Rust adds for safety | Concurrent `shdeps update` runs preserve manifest/.links/.binlinks integrity |
 | Δ5 | Wrapper refuses Bash <4.3 with remediation message | Clearer than cryptic `declare -A` failures | Source wrapper under Bash 3.2: clean refusal, non-zero exit, no functions registered |
