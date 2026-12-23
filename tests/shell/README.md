@@ -6,7 +6,11 @@ around the Rust `shdeps` core.
 ## Layout
 
 - `helpers.sh` owns shared fixture setup and assertions.
-- `helpers-test` verifies shared temporary fixtures are reclaimed at exit.
+- `isolate.sh` gives a suite a scratch `HOME` and hides its caller's `SHDEPS_*`
+  and `XDG_*` settings. `helpers.sh` applies it; a suite that does not source
+  `helpers.sh` must source `isolate.sh` itself.
+- `helpers-test` verifies that shared temporary fixtures are reclaimed at exit,
+  and that the suites write nothing to their caller's home.
 - `install-sh-test` covers `install.sh`, including sourceable bootstrap mode.
 - `install-interruption-test` covers interruption-safe release activation in
   `install.sh`.

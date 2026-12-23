@@ -88,6 +88,17 @@ _assert_contains() {
   fi
 }
 
+_fixture_dir=$(mktemp -d)
+trap 'rm -rf "$_fixture_dir"' EXIT
+
+# install.sh reads its default destinations while it is sourced.
+# shellcheck source=isolate.sh
+source "$_test_dir/isolate.sh"
+_isolate_home "$_fixture_dir"
+# Unlike the other suites, this one must not name the checkout this way:
+# install.sh would take it for the installation to change.
+unset SHDEPS_DIR
+
 # Source install.sh in this shell with the dispatch suppressed via the
 # documented opt-out env var. The opt-out is necessary because
 # `. install.sh --bootstrap` is a real invocation pattern that the
@@ -99,9 +110,6 @@ export SHDEPS_INSTALL_SH_NO_DISPATCH
 # shellcheck source=../install.sh
 source "$_repo_root/install.sh"
 unset SHDEPS_INSTALL_SH_NO_DISPATCH
-
-_fixture_dir=$(mktemp -d)
-trap 'rm -rf "$_fixture_dir"' EXIT
 
 echo "=== install.sh: interrupted wait status recovery ==="
 
