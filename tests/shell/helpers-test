@@ -6,12 +6,14 @@ report=$(mktemp) || exit 1
 fixture=""
 caller_config=""
 colon_tmp=""
+decoy=""
 
 cleanup() {
   rm -f "$report"
   [[ -z "$fixture" ]] || rm -rf "$fixture"
   [[ -z "$caller_config" ]] || rm -f "$caller_config"
   [[ -z "$colon_tmp" ]] || rm -rf "$colon_tmp"
+  [[ -z "$decoy" ]] || rm -rf "$decoy"
 }
 trap cleanup EXIT
 
@@ -96,3 +98,80 @@ if [[ "$status" != 2 || "$output" != *"test TMPDIR must not contain ':'"* ]]; th
   exit 1
 fi
 echo "PASS: fixture rejects a colon in TMPDIR before locating mock commands"
+
+# A suite must stay out of its caller's home, whatever the caller exports. The
+# decoy stands in for that home. Its CLI does what the real one does during an
+# installation, link below $HOME, and also records that it was reached at all.
+decoy=$(mktemp -d) || exit 1
+mkdir "$decoy/home" "$decoy/out" || exit 1
+cat >"$decoy/cli" <<SH || exit 1
+#!/usr/bin/env bash
+printf '%s\\n' "\$*" >>"$decoy/out/cli-calls"
+[[ "\$*" != "__api version" ]] || printf 'abi:1\\n'
+[[ "\$*" != "__api link-extras"* ]] || mkdir -p "\$HOME/.local/share/man/man1"
+SH
+chmod +x "$decoy/cli" || exit 1
+cat >"$decoy/bash-env" <<SH || exit 1
+export SHDEPS_BIN="$decoy/home/bin/shdeps" SHDEPS_BIN_DIR="$decoy/home/bin"
+export SHDEPS_LUA_DIR="$decoy/home/lua" SHDEPS_RUST_CLI="$decoy/cli"
+SH
+
+run_with_decoy() {
+  env HOME="$decoy/home" BASH_ENV="$decoy/bash-env" \
+    XDG_CACHE_HOME="$decoy/home/cache" XDG_CONFIG_HOME="$decoy/home/config" \
+    XDG_DATA_HOME="$decoy/home/data" XDG_STATE_HOME="$decoy/home/state" \
+    SHDEPS_BIN="$decoy/home/bin/shdeps" SHDEPS_DIR="$decoy/home/checkout" \
+    SHDEPS_BIN_DIR="$decoy/home/bin" SHDEPS_CONF_DIR="$decoy/home/conf" \
+    SHDEPS_INSTALL_DIR="$decoy/home/share" SHDEPS_LUA_DIR="$decoy/home/lua" \
+    SHDEPS_STATE_DIR="$decoy/home/shdeps" SHDEPS_RUST_CLI="$decoy/cli" \
+    SHDEPS_TEST_CARGO_LOG="$decoy/home/cargo" SHDEPS_TEST_CURL_LOG="$decoy/home/curl" \
+    SHDEPS_TEST_MARKER_DIR="$decoy/home/marker" \
+    "$@"
+}
+
+# shellcheck disable=SC2016 # The child expands these.
+if ! SHDEPS_TEST_REQUIRE_FISH=1 run_with_decoy bash -c '
+  set -eu
+  source "$1"
+  [[ "$HOME" == "$_SHDEPS_TEST_TMP_ROOT"/* && -d "$HOME" ]]
+  [[ -n "$SHDEPS_DIR" && "$SHDEPS_TEST_REQUIRE_FISH" == 1 ]]
+  left=$(env | grep -E "^(SHDEPS_|XDG_.*_HOME=|BASH_ENV=)" | grep -v "^SHDEPS_TEST_REQUIRE_FISH=") || :
+  [[ -z "$left" ]] || { printf "still set: %s\n" "$left" >&2; exit 1; }
+' bash "$REPO_ROOT/tests/shell/helpers.sh"; then
+  echo "FAIL: a suite inherits its caller's home or shdeps settings" >&2
+  exit 1
+fi
+echo "PASS: a suite gets its own home and none of its caller's shdeps settings"
+
+for suite in "$REPO_ROOT"/tests/shell/*-test; do
+  [[ "$suite" != */helpers-test ]] || continue
+  if ! grep -Eq '^(\.|source) .*/(helpers|isolate)\.sh"$' "$suite"; then
+    echo "FAIL: ${suite##*/} sources neither helpers.sh nor isolate.sh" >&2
+    exit 1
+  fi
+done
+echo "PASS: every suite sources the home isolation"
+
+for path in "$REPO_ROOT"/tests/shell/*-test; do
+  suite=${path##*/}
+  case "$suite" in
+    # The wrapper suite needs a built binary, which this job may not have, and
+    # the interruption suite takes longer than all the others together. Both
+    # source helpers.sh, and the check above covers that.
+    helpers-test | shdeps-wrapper-test | install-interruption-test) continue ;;
+  esac
+  status=0
+  run_with_decoy "$path" >"$decoy/out/log" 2>&1 || status=$?
+  written=$(ls -A "$decoy/home")
+  if [[ "$status" != 0 || -n "$written" || -e "$decoy/out/cli-calls" ]]; then
+    echo "FAIL: $suite is not isolated from its caller (exit $status)" >&2
+    echo "in the caller's home: ${written:-nothing}" >&2
+    if [[ -e "$decoy/out/cli-calls" ]]; then
+      echo "calls to the caller's CLI:" >&2
+      cat "$decoy/out/cli-calls" >&2
+    fi
+    grep FAIL "$decoy/out/log" >&2
+    exit 1
+  fi
+  echo "PASS: $suite writes nothing to its caller's home"
+done
