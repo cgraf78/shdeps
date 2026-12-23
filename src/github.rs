@@ -8,7 +8,7 @@
 //! without touching the network.
 
 use std::fs;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,6 +22,10 @@ use crate::state;
 use crate::tool_version;
 
 const GH_TOKEN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bytes read from a token file. Far more than any token, and a wrong path to a
+/// huge file costs nothing.
+const TOKEN_FILE_LIMIT: u64 = 4096;
 
 /// Release asset identity needed by shdeps install/update code.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -349,11 +353,13 @@ pub(crate) fn invalidate_release_checks(state_dir: &Path, repo: &str) -> io::Res
 ///
 /// `GH_TOKEN` wins because it is the most explicit runtime credential knob for
 /// shdeps and mirrors the fix used by related CI jobs to avoid rate limiting.
-/// `GITHUB_TOKEN` is a common Actions/default fallback. `gh auth token` is last
-/// and interactive-only because it can touch user configuration, wake desktop
+/// `GITHUB_TOKEN` is a common Actions/default fallback. `SHDEPS_GITHUB_TOKEN_FILE`
+/// names a file to read at the moment of use, so unattended callers can
+/// authenticate without every process inheriting the credential, and a replaced
+/// token takes effect on the next run. `gh auth token` is last and interactive-only because it can touch user configuration, wake desktop
 /// credential helpers, and may be slower, so warm commands should only pay for
 /// it on paths that are already doing network work and are attached to a real
-/// terminal. Headless callers that need auth should pass GH_TOKEN/GITHUB_TOKEN.
+/// terminal. Headless callers that need auth should pass one of the first three.
 pub fn token(env: &impl Env, runner: &impl Runner) -> Option<String> {
     token_with_terminal(
         env,
@@ -371,6 +377,7 @@ fn token_with_terminal(
 ) -> Option<String> {
     env_token(env, "GH_TOKEN")
         .or_else(|| env_token(env, "GITHUB_TOKEN"))
+        .or_else(|| file_token(env))
         .or_else(|| {
             gh_token_allowed(env, stdin_terminal, stdout_terminal)
                 .then(|| gh_token(runner))
@@ -383,6 +390,35 @@ fn env_token(env: &impl Env, name: &str) -> Option<String> {
         .and_then(|value| value.into_string().ok())
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+/// Reads the first line of the file named by `SHDEPS_GITHUB_TOKEN_FILE`.
+///
+/// Authentication is optional, so a missing, unreadable, or empty file falls
+/// through to the next source instead of failing the run. So does anything but a
+/// regular file, because opening a FIFO could block forever. A line that could
+/// not be a token (inner whitespace, control or non-ASCII characters) is skipped
+/// too: it would otherwise reach an HTTP header.
+///
+/// This reads the file itself: `Env::read_to_string` answers for platform
+/// probes, and the update paths' implementations return nothing from it.
+fn file_token(env: &impl Env) -> Option<String> {
+    let path = env
+        .var_os("SHDEPS_GITHUB_TOKEN_FILE")
+        .filter(|path| !path.is_empty())?;
+    if !fs::metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut start = Vec::new();
+    fs::File::open(&path)
+        .ok()?
+        .take(TOKEN_FILE_LIMIT)
+        .read_to_end(&mut start)
+        .ok()?;
+    let line = start.split(|byte| *byte == b'\n').next()?;
+    let token = std::str::from_utf8(line).ok()?.trim();
+    (!token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()))
+        .then(|| token.to_owned())
 }
 
 fn gh_token(runner: &impl Runner) -> Option<String> {
@@ -505,8 +541,9 @@ impl ApiAsset {
 mod tests {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
+    use std::fs;
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use super::{
@@ -799,6 +836,79 @@ mod tests {
     }
 
     #[test]
+    fn token_file_is_used_after_env_and_before_gh_cli() {
+        let file = TokenFile::new("order", b"from-file\nsecond line\n");
+        let env = || file.env();
+
+        assert_eq!(
+            token(&env().with_var("GH_TOKEN", "explicit"), &PanicRunner).as_deref(),
+            Some("explicit")
+        );
+        assert_eq!(
+            token(&env().with_var("GITHUB_TOKEN", "actions"), &PanicRunner).as_deref(),
+            Some("actions")
+        );
+        assert_eq!(
+            token(
+                &env().with_var("SHDEPS_ALLOW_GH_AUTH_TOKEN", "1"),
+                &PanicRunner
+            )
+            .as_deref(),
+            Some("from-file")
+        );
+    }
+
+    #[test]
+    fn token_file_works_without_a_terminal() {
+        let file = TokenFile::new("headless", b"from-file\r\n");
+        let env = file.env();
+
+        assert_eq!(
+            super::token_with_terminal(&env, &PanicRunner, false, false).as_deref(),
+            Some("from-file")
+        );
+    }
+
+    #[test]
+    fn unusable_token_file_falls_through_to_gh_cli() {
+        let runner = FakeRunner::new().with_gh_token("from-gh");
+        let setting = |path: &str| FakeEnv::new().with_var("SHDEPS_GITHUB_TOKEN_FILE", path);
+        let contents: [&[u8]; 7] = [
+            b"",
+            b"\n",
+            b"  \nsecond-line\n",
+            b"two words\n",
+            b"bell\x07\n",
+            "\u{e9}-token\n".as_bytes(),
+            b"\xff\xfe\n",
+        ];
+        let files: Vec<_> = contents
+            .iter()
+            .enumerate()
+            .map(|(index, content)| TokenFile::new(&format!("unusable-{index}"), content))
+            .collect();
+        let directory = std::env::temp_dir();
+
+        for env in [
+            setting("/missing"),
+            setting(""),
+            setting(directory.to_str().unwrap()),
+        ]
+        .into_iter()
+        .chain(files.iter().map(TokenFile::env))
+        {
+            assert_eq!(
+                super::token_with_terminal(&env, &PanicRunner, false, false),
+                None
+            );
+            assert_eq!(
+                super::token_with_terminal(&env, &runner, true, true).as_deref(),
+                Some("from-gh")
+            );
+        }
+    }
+
+    #[test]
     fn token_skips_gh_cli_in_headless_contexts() {
         assert_eq!(
             super::token_with_terminal(&FakeEnv::new(), &PanicRunner, false, false).as_deref(),
@@ -860,6 +970,28 @@ mod tests {
         fn with_var(mut self, name: &str, value: &str) -> Self {
             self.vars.insert(name.to_owned(), OsString::from(value));
             self
+        }
+    }
+
+    /// A real file, because the lookup reads the file system.
+    struct TokenFile(PathBuf);
+
+    impl TokenFile {
+        fn new(name: &str, content: &[u8]) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("shdeps-token-file-{name}-{}", std::process::id()));
+            fs::write(&path, content).unwrap();
+            Self(path)
+        }
+
+        fn env(&self) -> FakeEnv {
+            FakeEnv::new().with_var("SHDEPS_GITHUB_TOKEN_FILE", self.0.to_str().unwrap())
+        }
+    }
+
+    impl Drop for TokenFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
         }
     }
 

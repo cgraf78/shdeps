@@ -194,6 +194,7 @@ that recorded owner and same-name updates refresh stale rows.
 | `SHDEPS_JOBS`        | auto (`nproc`)                                          | Max concurrent probes and parallel non-package installs (`github*`, `cargo`, `go`, `uv`, `npm`). Explicit values win; `1` = sequential.                                               |
 | `SHDEPS_STATE_LOCK_TIMEOUT_SECS` | `1800`                                      | Max seconds a mutating command waits for another live `shdeps update`/`prune` holder before failing with lock metadata.                                                               |
 | `SHDEPS_CHECKOUT_LOCK_TIMEOUT_SECS` | `1800`                                   | Max seconds a `github:repo` mutation waits for the shared installer/Shdeps checkout lock. Values use the strict v1 grammar: a nonnegative decimal integer of at most 9 digits.          |
+| `SHDEPS_GITHUB_TOKEN_FILE` | unset                                         | File whose first line is a GitHub token, used when `GH_TOKEN` and `GITHUB_TOKEN` are unset |
 
 ## Install Methods
 
@@ -405,8 +406,8 @@ Forced and stale checks for an installed release use GitHub's public
 installed command version, the dependency is current without consuming the
 unauthenticated API's per-IP quota or probing `gh auth token`. Fresh installs
 and changed releases still use the API because shdeps needs authoritative asset
-metadata; set `GH_TOKEN` for those checks when operating a large fleet or using
-private repositories.
+metadata; set `GH_TOKEN` or `SHDEPS_GITHUB_TOKEN_FILE` for those checks when operating a
+large fleet or using private repositories.
 
 An upstream release with no host-compatible asset keeps an already-owned,
 usable release command with an update-pending warning and retries on the next
@@ -417,7 +418,14 @@ A release metadata check that fails (an exhausted API quota or a GitHub outage)
 keeps a usable installed command and retries on the next update, but reports it
 as a warning, not as current: the installed release may be out of date. A
 missing command and `--reinstall` still fail. Hosts sharing one egress IP share
-the unauthenticated quota, so set `GH_TOKEN` for unattended fleet updates.
+the unauthenticated quota, so set `GH_TOKEN` or `SHDEPS_GITHUB_TOKEN_FILE` for
+unattended fleet updates.
+
+GitHub credentials are looked up in this order: `GH_TOKEN`, `GITHUB_TOKEN`, the
+first line of the file named by `SHDEPS_GITHUB_TOKEN_FILE`, then `gh auth token`
+(only in a terminal, or with `SHDEPS_ALLOW_GH_AUTH_TOKEN=1`). The file is read
+when shdeps needs it, so nothing has to export the token itself, and a replaced
+token is used by the next run. A missing, unreadable, or empty file is skipped.
 
 ### `cargo` — Rust Crates
 
