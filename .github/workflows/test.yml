@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@465430a378c694c061dfd0dc63dcb8f544b44f55
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@74167607985d87fb75644c8d6ba2b22b74b83cd5
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -77,7 +77,7 @@ jobs:
         SHDEPS_RUST_CLI=target/release/shdeps tests/shell/shdeps-wrapper-test
 
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@465430a378c694c061dfd0dc63dcb8f544b44f55
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@74167607985d87fb75644c8d6ba2b22b74b83cd5
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -101,7 +101,7 @@ jobs:
         tests/shell/release-scripts-test
 
   bash32:
-    uses: cgraf78/actions/.github/workflows/bash32-ci.yml@465430a378c694c061dfd0dc63dcb8f544b44f55
+    uses: cgraf78/actions/.github/workflows/bash32-ci.yml@74167607985d87fb75644c8d6ba2b22b74b83cd5
     with:
       # install.sh runs before shdeps can provide a newer shell, including on
       # stock macOS. This compatibility gate is therefore product behavior,
@@ -144,4 +144,4 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This
       # gate verifies every unavoidable action literal and all vendored release
       # scripts still match that single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@465430a378c694c061dfd0dc63dcb8f544b44f55
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@74167607985d87fb75644c8d6ba2b22b74b83cd5

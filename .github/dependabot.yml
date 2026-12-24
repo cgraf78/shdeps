@@ -21,9 +21,10 @@ updates:
       time: "07:00"
       timezone: "America/Chicago"
 
-  # Raises .github/rust-toolchain.toml, the release that CI installs as stable.
+  # Raises ci/rust-toolchain.toml, the release that CI installs as stable. Dependabot
+  # may not change such a file below .github.
   - package-ecosystem: "rust-toolchain"
-    directory: "/.github"
+    directory: "/ci"
     schedule:
       interval: "weekly"
       day: "monday"
