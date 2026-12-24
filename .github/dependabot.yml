@@ -20,3 +20,12 @@ updates:
       day: "monday"
       time: "07:00"
       timezone: "America/Chicago"
+
+  # Raises .github/rust-toolchain.toml, the release that CI installs as stable.
+  - package-ecosystem: "rust-toolchain"
+    directory: "/.github"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "07:00"
+      timezone: "America/Chicago"

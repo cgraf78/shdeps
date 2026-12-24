@@ -1,0 +1,6 @@
+# The Rust release that shared CI and release builds install as `stable`.
+# Dependabot raises it by pull request, so new lints fail there and not on the
+# default branch. Cargo does not read the file in this folder: local builds keep
+# their own compiler.
+[toolchain]
+channel = "1.101.0"
