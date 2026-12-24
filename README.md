@@ -538,7 +538,7 @@ export MANPATH="$HOME/.local/share/man:$MANPATH"
 fpath=("$HOME/.local/share/zsh/site-functions" $fpath)
 ```
 
-Symlinks are tracked per-dep in `$SHDEPS_STATE_DIR/<name>.links`. Running `shdeps prune` removes symlinks along with the dep. Updates clean stale symlinks that still point into the dep's install before re-linking (a name another dep has since taken over is left alone), and retire tracked links left dangling by an install root that no longer exists. A custom hook that calls `shdeps_link_extras` should pass the same install dir on every run, since only stale links pointing into that dir are removed.
+Symlinks are tracked per-dep in `$SHDEPS_STATE_DIR/<name>.links`. Running `shdeps prune` removes symlinks along with the dep, also when the install root is already gone. Updates clean stale symlinks that still point into the dep's install before re-linking (a name another dep has since taken over is left alone), and retire tracked links left dangling by an install root that no longer exists. A custom hook that calls `shdeps_link_extras` should pass the same install dir on every run, since only stale links pointing into that dir are removed.
 
 ## CLI Usage
 

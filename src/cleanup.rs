@@ -628,6 +628,18 @@ pub(crate) fn remove_builtin_with_evidence(
                 None
             };
 
+            if binary == method::GITHUB_RELEASE {
+                let mut links = vec![public_bin.clone()];
+                for kind in [Kind::Bin, Kind::Extras] {
+                    // An unreadable ledger is reported by `unlink_state` below.
+                    let ledger = link_state::path(&roots.state_dir, &entry.name, kind);
+                    links.extend(link_state::read(&ledger).unwrap_or_default());
+                }
+                let root = roots.install_dir.join(&entry.name);
+                for link in retire_links_into_missing_root(&links, &root) {
+                    summary.note_removed(link);
+                }
+            }
             unlink_state(roots, &entry.name, Kind::Bin, &owner_roots, &mut summary)?;
             unlink_state(roots, &entry.name, Kind::Extras, &owner_roots, &mut summary)?;
             if !preserve_public_launcher {
@@ -802,6 +814,34 @@ pub(crate) fn immediate_symlink_target(path: &Path) -> Option<PathBuf> {
         path.parent().unwrap_or_else(|| Path::new(".")).join(target)
     };
     Some(lexical_normalize(&resolved))
+}
+
+/// Removes those of a release's `links` that dangle into its missing `root`,
+/// and returns them.
+///
+/// A release whose archive became a single binary has no root left that could
+/// prove ownership, but links into the old one can remain. Callers forget the
+/// ledger next, and nothing could find the links after that. Best effort: a
+/// link that cannot be removed must not stop the rest of the cleanup.
+pub(crate) fn retire_links_into_missing_root(links: &[PathBuf], root: &Path) -> Vec<PathBuf> {
+    // Anything at the root's path now was not put there by the release.
+    if !fs::symlink_metadata(root).is_err_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    }) {
+        return Vec::new();
+    }
+    let owner = [root.to_path_buf()];
+    links
+        .iter()
+        .filter(|link| {
+            crate::extras::dangles_into(link, root)
+                && unlink_owned_symlink(link, &owner).unwrap_or(false)
+        })
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn unlink_owned_symlink(path: &Path, roots: &[PathBuf]) -> Result<bool> {
@@ -1421,7 +1461,8 @@ mod tests {
     use super::quarantine_matching_with;
     use super::{
         Roots, Summary, capture_evidence, lexical_normalize, method_transitions,
-        remove_builtin_with_evidence, remove_stamps, safe_repo_root, symlink_targets_any_root,
+        remove_builtin_with_evidence, remove_stamps, retire_links_into_missing_root,
+        safe_repo_root, symlink_targets_any_root,
     };
     use crate::config::Entry;
     use crate::github_release_install;
@@ -1969,6 +2010,184 @@ mod tests {
 
         assert!(!old_root.exists());
         assert_eq!(fs::read_to_string(public).unwrap(), "replacement command\n");
+    }
+
+    /// Tracks one link of each kind for `owner/tool`, whose release root is not
+    /// a proven archive, prunes it, and reports which links are left.
+    #[cfg(unix)]
+    fn links_left_by_release_cleanup(fixture: &Fixture) -> Vec<&'static str> {
+        let root = fixture.roots.install_dir.join("owner/tool");
+        let public = fixture.roots.bin_dir.join("tool");
+        let links = fixture.dir.join("links");
+        let elsewhere = fixture.dir.join("elsewhere");
+        fs::create_dir_all(&fixture.roots.bin_dir).unwrap();
+        fs::create_dir_all(&links).unwrap();
+        fs::write(&elsewhere, "live\n").unwrap();
+
+        symlink(root.join("bin/tool"), &public).unwrap();
+        symlink(root.join("bin/extra"), links.join("command")).unwrap();
+        symlink(root.join("completions/_tool"), links.join("completion")).unwrap();
+        // The same tool name with a longer suffix is another dependency.
+        symlink(
+            fixture.roots.install_dir.join("owner/tool-two/_tool"),
+            links.join("sibling"),
+        )
+        .unwrap();
+        symlink(&elsewhere, links.join("repointed")).unwrap();
+        fs::write(links.join("regular"), "user\n").unwrap();
+        symlink(root.join("untracked"), links.join("untracked")).unwrap();
+        link_state::write(
+            &link_state::path(&fixture.roots.state_dir, "owner/tool", Kind::Bin),
+            &[public.clone(), links.join("command")],
+        )
+        .unwrap();
+        let ledger = link_state::path(&fixture.roots.state_dir, "owner/tool", Kind::Extras);
+        link_state::write(
+            &ledger,
+            &["completion", "sibling", "repointed", "regular"].map(|name| links.join(name)),
+        )
+        .unwrap();
+
+        remove_for_test(
+            &ManifestEntry::new(
+                "owner/tool",
+                "github:release",
+                "tool",
+                public.to_string_lossy(),
+            ),
+            &fixture.roots,
+        )
+        .unwrap();
+
+        assert!(!ledger.exists());
+        let mut left = [
+            "command",
+            "completion",
+            "sibling",
+            "repointed",
+            "regular",
+            "untracked",
+        ]
+        .into_iter()
+        .filter(|name| fs::symlink_metadata(links.join(name)).is_ok())
+        .collect::<Vec<_>>();
+        if fs::symlink_metadata(&public).is_ok() {
+            left.push("public");
+        }
+        left
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn release_cleanup_removes_only_tracked_links_into_its_missing_root() {
+        let fixture = Fixture::new("release-missing-root");
+
+        assert_eq!(
+            links_left_by_release_cleanup(&fixture),
+            ["sibling", "repointed", "regular", "untracked"]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn missing_root_keeps_a_relative_link_that_works() {
+        // `bin` is a link to a deeper folder, so the text of the relative
+        // target names the missing root while the link itself resolves.
+        let fixture = Fixture::new("missing-root-relative");
+        let root = fixture.dir.join("share/owner/tool");
+        let live = fixture.dir.join("opt/share/owner/tool");
+        let link = fixture.dir.join("bin/tool");
+        fs::create_dir_all(live.parent().unwrap()).unwrap();
+        fs::create_dir_all(fixture.dir.join("opt/bin")).unwrap();
+        fs::write(&live, "live\n").unwrap();
+        symlink("opt/bin", fixture.dir.join("bin")).unwrap();
+        symlink("../share/owner/tool", &link).unwrap();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "live\n");
+
+        assert!(retire_links_into_missing_root(std::slice::from_ref(&link), &root).is_empty());
+
+        assert_eq!(fs::read_to_string(&link).unwrap(), "live\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn missing_root_below_a_regular_file_retires_links() {
+        let fixture = Fixture::new("missing-root-below-file");
+        let root = fixture.dir.join("share/owner/tool");
+        let link = fixture.dir.join("tool.1");
+        fs::create_dir_all(fixture.dir.join("share")).unwrap();
+        fs::write(fixture.dir.join("share/owner"), "file\n").unwrap();
+        symlink(root.join("man/tool.1"), &link).unwrap();
+
+        assert_eq!(
+            retire_links_into_missing_root(std::slice::from_ref(&link), &root),
+            std::slice::from_ref(&link)
+        );
+
+        assert!(fs::symlink_metadata(&link).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn release_cleanup_finishes_when_a_link_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores directory permissions
+        }
+        let fixture = Fixture::new("release-locked-link");
+        let locked = fixture.dir.join("locked");
+        let link = locked.join("_tool");
+        let public = fixture.roots.bin_dir.join("tool");
+        fixture.write_bin("tool", "raw release\n");
+        fs::create_dir_all(&locked).unwrap();
+        symlink(fixture.roots.install_dir.join("owner/tool/_tool"), &link).unwrap();
+        link_state::write(
+            &link_state::path(&fixture.roots.state_dir, "owner/tool", Kind::Extras),
+            std::slice::from_ref(&link),
+        )
+        .unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = remove_for_test(
+            &ManifestEntry::new(
+                "owner/tool",
+                "github:release",
+                "tool",
+                public.to_string_lossy(),
+            ),
+            &fixture.roots,
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        result.unwrap();
+        assert!(!public.exists());
+        assert!(fs::symlink_metadata(&link).is_ok());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn release_cleanup_keeps_links_through_an_unproven_root() {
+        // Whatever is at the old root's path now was not put there by the
+        // release, even a link whose own target is missing.
+        let fixture = Fixture::new("release-unproven-root");
+        let root = fixture.roots.install_dir.join("owner/tool");
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        symlink(fixture.dir.join("unmounted"), &root).unwrap();
+
+        assert_eq!(
+            links_left_by_release_cleanup(&fixture),
+            [
+                "command",
+                "completion",
+                "sibling",
+                "repointed",
+                "regular",
+                "untracked",
+                "public"
+            ]
+        );
+        assert!(fs::symlink_metadata(&root).is_ok());
     }
 
     #[test]

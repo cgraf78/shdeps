@@ -129,7 +129,7 @@ fn retire_dangling(state_path: &Path, install_dir: &Path) -> Result<()> {
 /// canonicalized. Shdeps always links extras to the absolute
 /// `root.join(...)`, so a relative target was made by someone else and is
 /// never claimed.
-fn dangles_into(link: &Path, root: &Path) -> bool {
+pub(crate) fn dangles_into(link: &Path, root: &Path) -> bool {
     let Ok(target) = fs::read_link(link) else {
         return false;
     };
