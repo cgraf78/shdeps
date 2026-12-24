@@ -2960,6 +2960,16 @@ fn cleanup_snapshot(
             let preserve_public_launcher = binary == method::GITHUB_RELEASE
                 && transition.archive_state != ArchiveState::None
                 && github_release_install::is_non_symlink(&public_bin);
+            if binary == method::GITHUB_RELEASE {
+                let links = std::iter::once(&public_bin)
+                    .chain(&transition.bin_links)
+                    .chain(&transition.extra_links)
+                    .filter(|link| !preserve.contains(*link))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let root = roots.install_dir.join(&transition.old.name);
+                cleanup::retire_links_into_missing_root(&links, &root);
+            }
             unlink_snapshot(
                 &roots.state_dir,
                 &transition.old.name,
@@ -3947,6 +3957,46 @@ mod tests {
             fs::read_to_string(install_root.join("sentinel")).unwrap(),
             "preserve"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cleanup_snapshot_removes_links_into_a_release_root_that_is_gone() {
+        let dir = temp_dir("release-missing-root");
+        let roots = Roots {
+            conf_dir: dir.join("conf"),
+            hooks_dir: dir.join("hooks"),
+            state_dir: dir.join("state"),
+            git_dev_dir: dir.join("git-dev"),
+            install_dir: dir.join("install"),
+            bin_dir: dir.join("bin"),
+            home: dir.join("home"),
+        };
+        let public = roots.bin_dir.join("tool");
+        let link = dir.join("completions/_tool");
+        fs::create_dir_all(&roots.install_dir).unwrap();
+        fs::create_dir_all(&roots.bin_dir).unwrap();
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::write(&public, "raw release").unwrap();
+        symlink(
+            roots.install_dir.join("owner/tool/completions/_tool"),
+            &link,
+        )
+        .unwrap();
+        let ledger = link_state::path(&roots.state_dir, "owner/tool", Kind::Extras);
+        link_state::write(&ledger, std::slice::from_ref(&link)).unwrap();
+        let manifest = Manifest::parse(&format!(
+            "owner/tool|github:release|tool|{}\n",
+            public.display()
+        ));
+        let new_entry = parse_entry("owner/tool|pkg|other|-|-", Some("apt"));
+        let transitions = by_name(&manifest, std::slice::from_ref(&new_entry), &roots).unwrap();
+
+        cleanup_snapshot_for_test(&new_entry, &transitions["owner/tool"], &roots).unwrap();
+
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(!ledger.exists());
+        assert!(!public.exists());
     }
 
     #[test]

@@ -9042,6 +9042,37 @@ fn prune_removes_rows_filtered_out_on_this_host() {
 }
 
 #[test]
+fn prune_removes_links_into_a_release_root_that_is_gone() {
+    use std::os::unix::fs::symlink;
+
+    // The live incident: an archive release became a single binary, so its
+    // root is gone, but its completion link and the ledger are still there.
+    let fixture = Fixture::new("prune-missing-release-root");
+    fixture.write("conf/deps.conf", "keep custom\n");
+    fixture.write_executable("bin/tool", "#!/bin/sh\n");
+    let public = fixture.dir.join("bin/tool");
+    fixture.write(
+        "state/manifest",
+        &format!("owner/tool|github:release|tool|{}\n", public.display()),
+    );
+    let link = fixture.dir.join("completions/_tool");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink(
+        fixture.dir.join("share/owner/tool/completions/_tool"),
+        &link,
+    )
+    .unwrap();
+    fixture.write("state/owner/tool.links", &format!("{}\n", link.display()));
+
+    let removed = run(&mut fixture.command(["prune", "-y"]));
+
+    assert_success(&removed);
+    assert!(fs::symlink_metadata(&link).is_err(), "{removed:?}");
+    assert!(!public.exists());
+    assert!(!fixture.dir.join("state/owner/tool.links").exists());
+}
+
+#[test]
 fn prune_fails_and_retries_when_uninstall_hook_fails() {
     // Cron runs `shdeps prune -y`; a hook that cannot finish (e.g. sudo
     // without a TTY) must surface as a failure and leave the row for the
