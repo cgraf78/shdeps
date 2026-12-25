@@ -296,6 +296,13 @@ enum InstallerRoot {
     /// A recorded release whose root is gone entirely behind a client's
     /// symlink launcher: update recreates the root and keeps the launcher.
     MissingRootSymlinkLauncher,
+    /// A recorded archive release whose root is gone behind Shdeps' own link,
+    /// as a run killed between the renames of the switch leaves it: update
+    /// recreates the root.
+    MissingRootOwnLink,
+    /// A recorded release whose command still names the root of an earlier
+    /// install base: update refuses.
+    MissingRootRelocated,
     /// An adoption interrupted after parking the root link: finished by update.
     Parked,
     /// The same symlinked root without the installer's ownership marker.
@@ -357,6 +364,10 @@ fn installer_root_fixture(name: &str, shape: InstallerRoot) -> Fixture {
     }
     if matches!(shape, InstallerRoot::MissingRootSymlinkLauncher) {
         // Neither a root nor a parked root link remains.
+    } else if matches!(shape, InstallerRoot::MissingRootOwnLink) {
+        symlink(root.join("bin/tool"), &public).unwrap();
+    } else if matches!(shape, InstallerRoot::MissingRootRelocated) {
+        symlink(fixture.dir.join("old-share/owner/tool/bin/tool"), &public).unwrap();
     } else if matches!(shape, InstallerRoot::ParkedSymlinkLauncher) {
         symlink(
             ".tool-standalone/current",
@@ -424,6 +435,8 @@ fn health_agrees_with_update_on_every_release_root() {
         (InstallerRoot::ParkedSymlinkLauncher, false),
         (InstallerRoot::StalePin, true),
         (InstallerRoot::MissingRootSymlinkLauncher, false),
+        (InstallerRoot::MissingRootOwnLink, false),
+        (InstallerRoot::MissingRootRelocated, true),
         (InstallerRoot::Parked, false),
         (InstallerRoot::Unmanaged, true),
         (InstallerRoot::AdoptedStaleLock, false),
@@ -462,7 +475,16 @@ fn health_agrees_with_update_on_every_release_root() {
                 let healthy = run(&mut fixture.command(["health"]));
                 assert_eq!(text(&healthy.stdout), "", "{shape:?} after adoption");
             }
-            InstallerRoot::StalePin => {
+            InstallerRoot::MissingRootOwnLink => {
+                assert_eq!(
+                    fs::read_link(fixture.dir.join("bin/tool")).unwrap(),
+                    root.join("bin/tool")
+                );
+                assert_success(&run(&mut Command::new(fixture.dir.join("bin/tool"))));
+                let healthy = run(&mut fixture.command(["health"]));
+                assert_eq!(text(&healthy.stdout), "", "{shape:?} after the repair");
+            }
+            InstallerRoot::StalePin | InstallerRoot::MissingRootRelocated => {
                 assert!(update_out.contains("release asset format changed"));
             }
             InstallerRoot::Adoptable

@@ -665,7 +665,7 @@ pub(crate) fn install_request(
             && archive != github_release_install::ArchiveState::Proven
             && !adopting
             && github_release_install::path_entry_exists(request.public_bin)?
-            && !github_release_install::launcher_fronts_missing_root(
+            && !github_release_install::missing_root_is_repairable(
                 &context.roots.state_dir,
                 &context.roots.install_dir,
                 request.public_bin,

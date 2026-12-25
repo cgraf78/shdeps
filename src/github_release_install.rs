@@ -183,9 +183,9 @@ pub(crate) enum UpgradeBlocker {
     },
     /// The root is gone while the public command is still a link, the shape
     /// only an archive install leaves; an archive upgrade cannot prove the
-    /// link is not someone else's and refuses to replace it. A provable
-    /// client launcher is the exception (`launcher_fronts_missing_root`):
-    /// the install preserves it, so recreating the root is safe.
+    /// link is not someone else's and refuses to replace it. Shdeps' own link
+    /// and a provable client launcher are the exceptions
+    /// (`missing_root_is_repairable`).
     MissingRoot,
     /// The marker exists but is not a regular file with the known content;
     /// every update fails closed on it.
@@ -227,8 +227,8 @@ pub(crate) enum UpgradeBlocker {
 /// is not already `Proven`, so a lock left beside an adopted root is inert. The installer only publishes archives, so a raw asset over its
 /// root is an unknowable format change like any other.
 ///
-/// A missing root behind a client's symlink launcher is not blocked: both
-/// sides share `launcher_fronts_missing_root` for that exception. The rest of
+/// A missing root behind Shdeps' own link or a client's symlink launcher is not
+/// blocked: both sides share `missing_root_is_repairable` for that. The rest of
 /// the predicate is restated here rather than shared with `install_request`;
 /// the CLI parity test `health_agrees_with_update_on_every_release_root`
 /// runs both against each root shape and pins agreement.
@@ -292,7 +292,7 @@ pub(crate) fn upgrade_blocker(
                 Ok(metadata) => metadata.file_type(),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return Ok((public_type.is_symlink()
-                        && !launcher_fronts_missing_root(state_dir, install_base, public, name)?)
+                        && !missing_root_is_repairable(state_dir, install_base, public, name)?)
                     .then_some(UpgradeBlocker::MissingRoot));
                 }
                 Err(error) => return Err(error.into()),
@@ -310,13 +310,63 @@ pub(crate) fn upgrade_blocker(
     }
 }
 
-/// Whether a client's symlink launcher fronts a release whose root is gone.
+/// Whether an update may recreate a recorded release whose root is gone.
 ///
 /// A missing root behind a public link normally blocks an archive upgrade,
 /// because the link could be someone else's that the install would replace.
-/// A provably foreign launcher is preserved by `install_archive`, so the
-/// update may recreate the root behind it. Shared by the update gate and
+/// Two kinds of link are safe: Shdeps' own, and a client's launcher that
+/// `install_archive` preserves. Shared by the update gate and
 /// `upgrade_blocker` so health and update cannot disagree.
+pub(crate) fn missing_root_is_repairable(
+    state_dir: &Path,
+    install_base: &Path,
+    public: &Path,
+    name: &str,
+) -> Result<bool> {
+    Ok(own_link_fronts_missing_root(install_base, public, name)?
+        || launcher_fronts_missing_root(state_dir, install_base, public, name)?)
+}
+
+/// Whether Shdeps' own public link points into a root that is gone.
+///
+/// This is what a run killed between the two renames of [`switch_root`]
+/// leaves behind, and nothing but a new install can bring the command back.
+/// Only a dangling link that names this root itself counts, logically or
+/// through the physical install base. Its text alone is no proof: the kernel
+/// follows `..` through a symlinked directory to another place than the
+/// spelling suggests, and a client's link written that way can still work. A
+/// link into the standalone installer's directory or into a parked root may
+/// also work, so those keep their own handling. An owner directory that is
+/// itself a dangling link, such as one to an unmounted disk, cannot take a new
+/// root either.
+fn own_link_fronts_missing_root(install_base: &Path, public: &Path, name: &str) -> Result<bool> {
+    let root = install_base.join(name);
+    if path_entry_exists(&root)? || path_entry_exists(&parked_root_link(&root))? {
+        return Ok(false);
+    }
+    let dangles = |path: &Path| match fs::metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => path_entry_exists(path),
+        // A loop, a file in place of a directory, or no permission: unknown.
+        Err(_) => Ok(false),
+    };
+    if !dangles(public)? {
+        return Ok(false);
+    }
+    if let Some(parent) = root.parent() {
+        if dangles(parent)? {
+            return Ok(false);
+        }
+    }
+    let mut roots = vec![root.clone()];
+    roots.extend(physical_spelling(&root));
+    Ok(crate::cleanup::symlink_targets_any_root(public, &roots))
+}
+
+/// Whether a client's symlink launcher fronts a release whose root is gone.
+///
+/// A provably foreign launcher is preserved by `install_archive`, so the
+/// update may recreate the root behind it.
 ///
 /// A link into a Shdeps archive root elsewhere (a relocated install base, or
 /// `$HOME` spelled differently) is unrecorded and so looks foreign, but it
@@ -324,7 +374,7 @@ pub(crate) fn upgrade_blocker(
 /// would report success while the command keeps running the old payload.
 /// Such links keep the refusal, as does any link through a directory spelled
 /// like this dependency's root (an unmarked legacy root elsewhere).
-pub(crate) fn launcher_fronts_missing_root(
+fn launcher_fronts_missing_root(
     state_dir: &Path,
     install_base: &Path,
     public: &Path,
@@ -3499,8 +3549,9 @@ mod tests {
 
     #[test]
     fn upgrade_blocker_reports_missing_root_behind_a_public_link() {
+        // The root of an earlier install base: the link may still run it.
         let (state, base, public) = blocker_fixture("blocker-missing-root");
-        symlink(base.join("owner/tool/bin/tool"), &public).unwrap();
+        symlink(base.join("old-share/owner/tool/bin/tool"), &public).unwrap();
 
         assert_eq!(
             blocker(&state, &base, &public, true),
@@ -3511,6 +3562,73 @@ mod tests {
             None,
             "before the first release install only the marker is consulted"
         );
+    }
+
+    #[test]
+    fn upgrade_blocker_allows_a_missing_root_behind_its_own_link() {
+        let (state, base, public) = blocker_fixture("blocker-own-missing-root");
+        let target = base.join("owner/tool/bin/tool");
+        symlink(&target, &public).unwrap();
+        assert_eq!(blocker(&state, &base, &public, true), None);
+
+        // Shdeps also writes the link through the physical install base.
+        let alias = base.with_file_name("alias-share");
+        symlink(&base, &alias).unwrap();
+        fs::create_dir_all(base.join("owner")).unwrap();
+        assert_eq!(blocker(&state, &alias, &public, true), None);
+
+        // A sibling whose name only starts like this root is not this root.
+        fs::remove_file(&public).unwrap();
+        symlink(base.join("owner/tool-extra/bin/tool"), &public).unwrap();
+        assert_eq!(
+            blocker(&state, &base, &public, true),
+            None,
+            "a foreign launcher elsewhere is preserved, not replaced"
+        );
+        assert!(!super::own_link_fronts_missing_root(&base, &public, "owner/tool").unwrap());
+    }
+
+    #[test]
+    fn a_working_link_spelled_like_the_missing_root_is_not_ours() {
+        // `bin` is a link to `data/bin`, so the kernel follows the relative
+        // target to `data/share`, while its text names the install base.
+        let (_state, base, public) = blocker_fixture("blocker-spelled-like-root");
+        let home = base.parent().unwrap();
+        let share = base.file_name().unwrap();
+        let bin = home.join("linked-bin");
+        fs::create_dir_all(home.join("data/bin")).unwrap();
+        symlink("data/bin", &bin).unwrap();
+        let public = bin.join(public.file_name().unwrap());
+        symlink(
+            std::path::Path::new("..")
+                .join(share)
+                .join("owner/tool/bin/tool"),
+            &public,
+        )
+        .unwrap();
+        let ours = || super::own_link_fronts_missing_root(&base, &public, "owner/tool").unwrap();
+        assert!(ours(), "it dangles as long as the client's tool is absent");
+
+        let client = home.join("data").join(share).join("owner/tool/bin/tool");
+        fs::create_dir_all(client.parent().unwrap()).unwrap();
+        fs::write(&client, "client").unwrap();
+        assert_eq!(fs::read(&public).unwrap(), b"client");
+        assert!(!ours());
+    }
+
+    #[test]
+    fn a_missing_root_below_an_unmounted_owner_directory_is_not_repairable() {
+        let (state, base, public) = blocker_fixture("blocker-unmounted-owner");
+        symlink(base.join("owner/tool/bin/tool"), &public).unwrap();
+        let disk = base.parent().unwrap().join("disk");
+        let _ = fs::remove_dir(base.join("owner"));
+        symlink(&disk, base.join("owner")).unwrap();
+        assert_eq!(
+            blocker(&state, &base, &public, true),
+            Some(super::UpgradeBlocker::MissingRoot)
+        );
+        fs::create_dir_all(&disk).unwrap();
+        assert_eq!(blocker(&state, &base, &public, true), None);
     }
 
     #[test]
