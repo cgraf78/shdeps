@@ -321,13 +321,19 @@ fn db_signatures(
     packages: &[ActivePackage],
 ) -> Result<Vec<(String, String)>> {
     let mut signatures = BTreeMap::new();
+    // Starting Homebrew takes much longer than all signatures together, so ask
+    // it once for a run, and only when a package needs the answer.
+    let mut prefix = None;
     for dep in packages {
         let key = db_key(pkg_mgr, &dep.package);
         if signatures.contains_key(&key) {
             continue;
         }
         let signature = match pkg_mgr {
-            "brew" => brew_signature(env_vars, runner, &dep.package)?,
+            "brew" => brew_signature(
+                prefix.get_or_insert_with(|| brew_prefix(env_vars, runner)),
+                &dep.package,
+            )?,
             "apt" => paths_signature([apt_status_path(env, env_vars)])?,
             "dnf" | "zypper" => rpm_signature()?,
             "pacman" => pacman_signature(&dep.package)?,
@@ -364,12 +370,8 @@ fn db_key(pkg_mgr: &str, package: &str) -> String {
     }
 }
 
-fn brew_signature(
-    env_vars: &BTreeMap<String, String>,
-    runner: &impl Runner,
-    package: &str,
-) -> Result<String> {
-    let prefix = env_vars
+fn brew_prefix(env_vars: &BTreeMap<String, String>, runner: &impl Runner) -> PathBuf {
+    env_vars
         .get("HOMEBREW_PREFIX")
         .filter(|value| !value.is_empty())
         .cloned()
@@ -381,10 +383,14 @@ fn brew_signature(
                 .map(|output| output.stdout.trim().to_owned())
                 .filter(|value| !value.is_empty())
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into()
+}
+
+fn brew_signature(prefix: &Path, package: &str) -> Result<String> {
     paths_signature([
-        PathBuf::from(&prefix).join("Cellar").join(package),
-        PathBuf::from(&prefix).join("Caskroom").join(package),
+        prefix.join("Cellar").join(package),
+        prefix.join("Caskroom").join(package),
     ])
 }
 
@@ -1054,15 +1060,20 @@ impl Hasher for StableHasher {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::thread;
     use std::time::Duration;
 
-    use super::{Inputs, Status, apt_status_path, current, path, recorded_commands, write};
+    use super::{
+        ActivePackage, Inputs, Status, apt_status_path, current, db_signatures, path,
+        recorded_commands, write,
+    };
 
     use crate::platform::RuntimeEnv;
+    use crate::process::{Output, Runner};
 
     #[test]
     fn stable_hasher_is_deterministic_and_distinguishes_distinct_inputs() {
@@ -1243,6 +1254,81 @@ mod tests {
             apt_status_path(&env, &vars),
             PathBuf::from("/data/data/com.termux/files/usr/var/lib/dpkg/status")
         );
+    }
+
+    /// Counts how often Homebrew is asked where it is installed.
+    struct Homebrew {
+        prefix: PathBuf,
+        works: bool,
+        starts: Cell<usize>,
+    }
+
+    impl Runner for Homebrew {
+        fn exists(&self, _command: &str) -> bool {
+            true
+        }
+
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout: Option<Duration>,
+        ) -> std::io::Result<Output> {
+            assert_eq!((program, args), ("brew", &["--prefix"][..]));
+            self.starts.set(self.starts.get() + 1);
+            Ok(Output {
+                success: self.works,
+                timed_out: false,
+                stdout: format!("{}\n", self.prefix.display()),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    fn homebrew_packages(names: &[&str]) -> Vec<ActivePackage> {
+        names
+            .iter()
+            .map(|name| ActivePackage {
+                name: (*name).to_owned(),
+                cmd: (*name).to_owned(),
+                package: (*name).to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn homebrew_is_asked_for_its_prefix_once() {
+        let fixture = Fixture::new("brew-prefix");
+        fixture.write("Cellar/jq/1.8/bin", "");
+        fixture.write("Caskroom/font/1/file", "");
+        let env = RuntimeEnv::new("macos", "example");
+        let packages = homebrew_packages(&["jq", "font", "absent"]);
+        let mut brew = Homebrew {
+            prefix: fixture.dir.clone(),
+            works: true,
+            starts: Cell::new(0),
+        };
+        let ask = |vars: &BTreeMap<String, String>, brew: &Homebrew, packages: &[ActivePackage]| {
+            db_signatures("brew", &env, vars, brew, packages).unwrap()
+        };
+
+        let asked = ask(&BTreeMap::new(), &brew, &packages);
+        assert_eq!(brew.starts.get(), 1);
+        assert_eq!(asked.len(), 3);
+
+        // The variable of `brew shellenv` gives the same proof without a start.
+        let vars = BTreeMap::from([(
+            "HOMEBREW_PREFIX".to_owned(),
+            fixture.dir.display().to_string(),
+        )]);
+        assert_eq!(ask(&vars, &brew, &packages), asked);
+        assert!(ask(&BTreeMap::new(), &brew, &[]).is_empty());
+        assert_eq!(brew.starts.get(), 1);
+
+        // Every run asks again, and one that gets no answer has another proof.
+        brew.works = false;
+        assert_ne!(ask(&BTreeMap::new(), &brew, &packages), asked);
+        assert_eq!(brew.starts.get(), 2);
     }
 
     #[test]
