@@ -124,6 +124,10 @@ impl Client for GatedClient<'_> {
         // it must remain available even after the API circuit breaker trips.
         self.inner.redirect_location(url)
     }
+
+    fn is_local(&self) -> bool {
+        self.inner.is_local()
+    }
 }
 
 impl GatedClient<'_> {

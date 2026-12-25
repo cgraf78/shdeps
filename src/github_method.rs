@@ -24,9 +24,11 @@ use crate::manifest::Manifest;
 use crate::method;
 use crate::platform::{self, RuntimeEnv};
 use crate::process::{self, Runner};
+use crate::release_folder;
 use crate::runtime::{Env, Roots};
 use crate::stamp;
 use crate::state;
+use crate::update_transition::interrupted_change_to_release;
 
 const METHOD_REPO_NO_ASSET: &str = "github:repo:no-compatible-release";
 const METHOD_REPO_LAST_KNOWN: &str = "github:repo:last-known";
@@ -116,6 +118,10 @@ where
     R: Runner + Sync,
     P: FnMut(usize, usize) -> Result<()>,
 {
+    if context.client.is_local() {
+        // No remote work to overlap or to wait for.
+        return resolve_entries(entries, context, options);
+    }
     let total = entries
         .iter()
         .filter(|entry| entry.method == method::GITHUB && active(entry, context.env))
@@ -260,6 +266,9 @@ where
     }
 
     let cache = Cache::new(&context.roots.state_dir, &entry.name);
+    if context.client.is_local() {
+        return folder_method(entry, context, &cache);
+    }
     if let Some(method) = resolve_local_method(entry, context, &cache, options)? {
         return Ok(method);
     }
@@ -296,6 +305,45 @@ where
         options,
         github::fetch_releases(&entry.name, &env, context.runner, context.client).ok(),
     )
+}
+
+/// Resolves one entry against a release folder, without touching what is
+/// remembered of GitHub.
+fn folder_method<R>(entry: &Entry, context: &Context<'_, R>, cache: &Cache) -> Result<&'static str>
+where
+    R: Runner,
+{
+    if release_owned(entry, context.manifest) {
+        return Ok(method::GITHUB_RELEASE);
+    }
+    match github::fetch_releases_with_token(&entry.name, context.client, None) {
+        Ok(releases)
+            if github_release::select(&entry.cmd, &releases, context.env, context.runner)
+                .is_none() =>
+        {
+            return Ok(method::GITHUB_REPO);
+        }
+        Err(crate::Error::Io(error)) if release_folder::is_not_in_folder(&error) => {}
+        // The installer reports what is wrong with a damaged file.
+        Ok(_) | Err(_) => return Ok(method::GITHUB_RELEASE),
+    }
+    if interrupted_change_to_release(entry, context.roots) {
+        return Ok(method::GITHUB_RELEASE);
+    }
+    // A dependency that the folder does not have stays with its method. Without
+    // any sign of one it must not end in a clone from GitHub, which the user
+    // did not expect to be asked.
+    let recorded = context
+        .manifest
+        .and_then(|manifest| manifest.get(&entry.name))
+        .is_some_and(|row| row.method == method::GITHUB_REPO);
+    if recorded {
+        return Ok(method::GITHUB_REPO);
+    }
+    Ok(match cache.read_stale_method(entry)? {
+        Some(method::GITHUB_REPO | METHOD_REPO_LAST_KNOWN) => method::GITHUB_REPO,
+        _ => method::GITHUB_RELEASE,
+    })
 }
 
 fn confirmed_current_release<R>(
@@ -344,6 +392,10 @@ fn resolve_local_method<R>(
 where
     R: Runner,
 {
+    if interrupted_change_to_release(entry, context.roots) {
+        // What is remembered led to the change or is older than it.
+        return Ok(None);
+    }
     if stamp::remote_fresh(&cache.stamp, options.freshness()) {
         let cached_method_file_exists = cache.method_file_exists()?;
         if let Some(method) = cache.read_method(entry)? {
@@ -417,9 +469,12 @@ where
             }
         }
         None => {
-            if release_owned(entry, context.manifest) {
+            if release_owned(entry, context.manifest)
+                || interrupted_change_to_release(entry, context.roots)
+            {
                 // Ownership survives both missing assets and failed metadata
-                // probes, even when an older negative cache says "repo".
+                // probes, even when an older negative cache says "repo". So does
+                // a change that only a release can finish.
                 return Ok(method::GITHUB_RELEASE);
             }
             // Prefer the last proven concrete method during transient GitHub

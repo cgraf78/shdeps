@@ -56,6 +56,7 @@ mod prune_journal;
 pub mod release_activate;
 pub mod release_artifact;
 pub mod release_asset;
+mod release_folder;
 pub mod release_stage;
 pub mod repo;
 mod repo_adopt;

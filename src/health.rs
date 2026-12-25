@@ -826,12 +826,17 @@ impl<'a> Scan<'a> {
             .map(|entry| {
                 let mut entry = entry.clone();
                 if entry.method == method::GITHUB {
-                    entry.method = crate::github_method::offline_method(
-                        &self.roots.state_dir,
-                        &entry,
-                        manifest,
-                    )
-                    .to_owned();
+                    entry.method =
+                        if update_transition::interrupted_change_to_release(&entry, self.roots) {
+                            method::GITHUB_RELEASE
+                        } else {
+                            crate::github_method::offline_method(
+                                &self.roots.state_dir,
+                                &entry,
+                                manifest,
+                            )
+                        }
+                        .to_owned();
                 }
                 entry
             })

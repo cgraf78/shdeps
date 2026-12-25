@@ -26,12 +26,13 @@ use crate::errors::Error;
 use crate::github_method;
 use crate::health;
 use crate::hooks::{BashCustomProbe, Uninstall};
-use crate::http::Curl;
+use crate::http::Client as _;
 use crate::jobs;
 use crate::manifest::{self, Manifest};
 use crate::method;
 use crate::process::{self, Process};
 use crate::prune::{self, Options as PruneOptions};
+use crate::release_folder;
 use crate::runtime::{self, Overrides, ProcessEnv};
 use crate::self_update::{self, Obstacle, Outcome, ReleaseArchiveOutcome, Target};
 use crate::stamp;
@@ -594,6 +595,14 @@ where
         writeln!(stderr, "error: unknown update argument '{arg}'")?;
         return Ok(2);
     }
+    // Before anything changes: a folder that cannot be used must not end in a
+    // half updated system.
+    let source = release_folder::Source::from_env()?;
+    // The outer update has said it when a hook runs this one. SHDEPS_NESTED is
+    // something else: a caller that draws the frame and still shows stderr.
+    if std::env::var_os("SHDEPS_HOOK_PHASE").is_none() {
+        write_release_source(&source, stderr)?;
+    }
     let roots = runtime::roots(&ProcessEnv, &options.overrides);
     ensure_bin_dir_on_path(&roots.bin_dir);
 
@@ -604,7 +613,7 @@ where
         remote_ttl: remote_ttl(),
         ..UpdateOptions::default()
     };
-    self_update_before_update(&roots, update_options, options, stderr)?;
+    let self_checked = self_update_before_update(&roots, update_options, options, &source, stderr)?;
     crate::cancellation::check()?;
 
     let pkg_mgr = process::detect_package_manager(&Process);
@@ -628,17 +637,20 @@ where
             &[],
             announce_mode(),
         );
-        if options.quiet {
-            return Ok(0);
+        if !options.quiet {
+            writeln!(stdout, "No dependencies configured.")?;
         }
-        writeln!(stdout, "No dependencies configured.")?;
-        return Ok(0);
+        return Ok(i32::from(!self_checked));
     }
 
     let hooks = custom_probe(&pkg_mgr, options.quiet, env.platform());
-    if let Some(message) =
-        update_prerequisite_error(&entries, &env, &Process, UpdatePrerequisitePhase::Initial)
-    {
+    if let Some(message) = update_prerequisite_error(
+        &entries,
+        &env,
+        &Process,
+        &source,
+        UpdatePrerequisitePhase::Initial,
+    ) {
         writeln!(stderr, "{message}")?;
         return Ok(1);
     }
@@ -652,7 +664,7 @@ where
     // One breaker for the whole update run: method resolution, release
     // prefetch, and per-dep installs share it so a single rate-limited
     // response stops all further doomed API calls (github_gate.rs).
-    let gate = crate::github_gate::GatedClient::new(&Curl);
+    let gate = crate::github_gate::GatedClient::new(&source);
     let (entries, summary, active_count) = if terminal_progress {
         let mut progress = TtyProgress::new_colored(stdout, terminal_progress_plan(&entries, &env));
         progress.start()?;
@@ -670,6 +682,7 @@ where
             &entries,
             &env,
             &Process,
+            &source,
             UpdatePrerequisitePhase::ConcreteOnly,
         ) {
             progress.clear_unfinished()?;
@@ -749,6 +762,7 @@ where
             &entries,
             &env,
             &Process,
+            &source,
             UpdatePrerequisitePhase::ConcreteOnly,
         ) {
             write_update_trip_warning(&gate, options.quiet, stderr)?;
@@ -844,8 +858,50 @@ where
         }
         write_update_summary_jsonl(&summary, &entries, active_count, &mut progress)?;
     }
+    if !options.verbose {
+        write_not_in_folder(&summary, stderr)?;
+    }
 
-    Ok(if summary.has_errors() { 1 } else { 0 })
+    Ok(i32::from(summary.has_errors() || !self_checked))
+}
+
+/// Says that releases come from a folder. Always, because everything that is
+/// then missing or old would look like GitHub's answer.
+fn write_release_source<E>(source: &release_folder::Source, stderr: &mut E) -> Result<()>
+where
+    E: Write,
+{
+    if let Some(folder) = source.folder() {
+        writeln!(
+            stderr,
+            "shdeps: using release folder {}; no release is requested from GitHub",
+            folder.display()
+        )?;
+    }
+    Ok(())
+}
+
+/// Names what the release folder does not hold in one line. Verbose output has
+/// a line for each of them.
+fn write_not_in_folder<E>(summary: &update::Summary, stderr: &mut E) -> Result<()>
+where
+    E: Write,
+{
+    let names = summary
+        .items
+        .iter()
+        .filter(|item| item.reason == update::ItemReason::NotInReleaseFolder)
+        .map(|item| item.name.as_str())
+        .collect::<Vec<_>>();
+    if !names.is_empty() {
+        writeln!(
+            stderr,
+            "shdeps: {} kept, not in the release folder: {}",
+            names.len(),
+            names.join(", ")
+        )?;
+    }
+    Ok(())
 }
 
 fn write_update_trip_warning<E>(
@@ -864,12 +920,15 @@ where
     Ok(())
 }
 
+/// Updates shdeps itself. False when its release in the folder is damaged; a
+/// failed check of GitHub never stops the dependencies.
 fn self_update_before_update<E>(
     roots: &runtime::Roots,
     update_options: UpdateOptions,
     options: &ParsedOptions,
+    source: &release_folder::Source,
     stderr: &mut E,
-) -> Result<()>
+) -> Result<bool>
 where
     E: Write,
 {
@@ -884,7 +943,7 @@ where
                     "shdeps: update self-check could not resolve install dir ({error}); continuing"
                 )?;
             }
-            return Ok(());
+            return Ok(true);
         }
     };
     let target = match self_update::target(&dir) {
@@ -897,14 +956,14 @@ where
                     "shdeps: update self-check could not inspect install ({error}); continuing"
                 )?;
             }
-            return Ok(());
+            return Ok(true);
         }
     };
     crate::cancellation::check()?;
 
     let has_explicit_install_dir = env::var_os("SHDEPS_DIR").is_some();
     if matches!(target, Target::SourceCheckout) && !has_explicit_install_dir {
-        return Ok(());
+        return Ok(true);
     }
     if matches!(target, Target::Unsupported { .. }) && !has_explicit_install_dir {
         // Test binaries and ad-hoc developer invocations can resolve to a
@@ -912,7 +971,7 @@ where
         // explicit wrapper-provided SHDEPS_DIR, there is no actionable
         // self-update target, so verbose `update` output should stay focused on
         // dependency work.
-        return Ok(());
+        return Ok(true);
     }
 
     let stamp_path = stamp::remote_path(&roots.state_dir, "shdeps", "self-update");
@@ -922,11 +981,13 @@ where
         force: update_options.force,
         reinstall: update_options.reinstall,
     };
-    if stamp::remote_fresh(&stamp_path, freshness) {
+    // A check of GitHub says nothing about the folder and the other way round.
+    let local = source.is_local() && matches!(target, Target::ReleaseArchive(_));
+    if !local && stamp::remote_fresh(&stamp_path, freshness) {
         if options.verbose {
             writeln!(stderr, "shdeps: update self-check skipped; stamp is fresh")?;
         }
-        return Ok(());
+        return Ok(true);
     }
 
     match target {
@@ -954,22 +1015,26 @@ where
             // unavailable or rate-limited, `shdeps update` should keep
             // managing dependencies without making every subsequent run
             // immediately retry the same failing endpoint.
-            touch_self_update_stamp(&stamp_path, update_options.now, options, stderr)?;
+            if !local {
+                touch_self_update_stamp(&stamp_path, update_options.now, options, stderr)?;
+            }
+            let refused = stamp::remote_path(&roots.state_dir, "shdeps", "refused");
             let result = self_update::release_archive(
                 &dir,
-                Some((
-                    &stamp::remote_path(&roots.state_dir, "shdeps", "refused"),
-                    update_options.now,
-                )),
+                (!local).then_some((refused.as_path(), update_options.now)),
                 &metadata,
                 &ProcessEnv,
                 &Process,
-                &Curl,
+                source,
             );
             crate::cancellation::check()?;
             match result {
                 Ok(summary) => {
                     write_update_release_self_update_result(&summary, options.verbose, stderr)?;
+                }
+                Err(error) if local => {
+                    writeln!(stderr, "error: shdeps itself was not updated: {error}")?;
+                    return Ok(false);
                 }
                 Err(error) => {
                     if options.verbose {
@@ -992,7 +1057,7 @@ where
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 fn touch_self_update_stamp<E>(
@@ -1021,10 +1086,12 @@ fn update_prerequisite_error(
     entries: &[Entry],
     env: &crate::platform::RuntimeEnv,
     runner: &impl process::Runner,
+    client: &dyn crate::http::Client,
     phase: UpdatePrerequisitePhase,
 ) -> Option<String> {
     let missing = update_prerequisites(entries, env, phase)
         .into_iter()
+        .filter(|prereq| prereq.command != method::DOWNLOAD_TOOL || !client.is_local())
         .filter(|prereq| {
             !runner.exists(prereq.command)
                 && !((phase == UpdatePrerequisitePhase::ConcreteOnly
@@ -1051,7 +1118,7 @@ fn needed_before_packages(
     env: &crate::platform::RuntimeEnv,
     prereq: UpdatePrerequisite,
 ) -> bool {
-    prereq.command == "curl"
+    prereq.command == method::DOWNLOAD_TOOL
         && entries
             .iter()
             .any(|entry| entry.method == method::GITHUB && update::active(entry, env))
@@ -1898,6 +1965,8 @@ where
         return Ok(2);
     }
 
+    let source = release_folder::Source::from_env()?;
+    write_release_source(&source, stderr)?;
     let dir = shdeps_install_dir()?;
     match self_update::target(&dir)? {
         Target::SourceCheckout => {
@@ -1907,8 +1976,14 @@ where
             Ok(summary.exit_code())
         }
         Target::ReleaseArchive(metadata) => {
-            match self_update::release_archive(&dir, None, &metadata, &ProcessEnv, &Process, &Curl)
-            {
+            match self_update::release_archive(
+                &dir,
+                None,
+                &metadata,
+                &ProcessEnv,
+                &Process,
+                &source,
+            ) {
                 Ok(summary) => {
                     crate::cancellation::check()?;
                     write_release_self_update(&summary, options.quiet, stdout, stderr)?;
@@ -2027,7 +2102,7 @@ fn resolve_github_entries(
         env,
         env_vars,
         github_options(options),
-        &Curl,
+        &release_folder::Source::from_env()?,
     )
 }
 
@@ -2039,13 +2114,14 @@ fn resolve_github_entry(
     env_vars: &BTreeMap<String, String>,
     options: &ParsedOptions,
 ) -> Result<Entry> {
+    let source = release_folder::Source::from_env()?;
     let context = github_method::Context {
         roots,
         manifest,
         env,
         env_vars,
         runner: &Process,
-        client: &Curl,
+        client: &source,
     };
     github_method::resolve_entry(entry, &context, github_options(options))
 }
@@ -3224,6 +3300,11 @@ where
         ReleaseArchiveOutcome::Kept { tag, obstacle } => {
             writeln!(stderr, "shdeps: {}", self_update_kept(tag, obstacle))?;
         }
+        ReleaseArchiveOutcome::NotInFolder => {
+            if !quiet {
+                writeln!(stdout, "shdeps: kept, not in the release folder")?;
+            }
+        }
         ReleaseArchiveOutcome::NoSelectableRelease => {
             writeln!(stderr, "shdeps: no stable release available")?;
         }
@@ -3329,6 +3410,9 @@ where
                 stderr,
                 "shdeps: update self-check found no newer release ({current})"
             )?;
+        }
+        ReleaseArchiveOutcome::NotInFolder => {
+            writeln!(stderr, "shdeps: kept, not in the release folder")?;
         }
         ReleaseArchiveOutcome::NoSelectableRelease => {
             writeln!(

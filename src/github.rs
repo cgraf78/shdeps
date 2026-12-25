@@ -137,6 +137,67 @@ pub fn installed_matches_tag(installed: &str, tag: &str) -> bool {
         .any(|candidate| candidate == installed)
 }
 
+/// True when `tag` surely names an older version than the installed command
+/// reports.
+///
+/// Compares the numbers that both start with. Publishers are free in what they
+/// call a release, so everything else counts as "cannot tell".
+pub(crate) fn tag_is_older(tag: &str, installed: &str) -> bool {
+    let Some(installed) = LeadingNumbers::of(installed) else {
+        return false;
+    };
+    let versions = comparable_versions(tag);
+    let Some(tag) = versions
+        .iter()
+        .find_map(|version| LeadingNumbers::of(version))
+    else {
+        return false;
+    };
+    for at in 0..tag.numbers.len().max(installed.numbers.len()) {
+        let (Some(tag), Some(installed)) = (tag.get(at), installed.get(at)) else {
+            return false;
+        };
+        if tag != installed {
+            return tag < installed;
+        }
+    }
+    false
+}
+
+/// The numbers that a version starts with.
+struct LeadingNumbers {
+    numbers: Vec<u64>,
+    /// Something else follows, such as `rc1` or a commit.
+    cut: bool,
+}
+
+impl LeadingNumbers {
+    /// Reads 1, 2, 3 from `1.2.3`, 3, 5 from `3.5a`, and the date and the time
+    /// from `20261014-225501-afb13a88`. None without a number.
+    fn of(version: &str) -> Option<Self> {
+        let mut numbers = Vec::new();
+        let mut cut = false;
+        for part in version.split(['.', '-', '_', '+']) {
+            let rest = part.trim_start_matches(|part: char| part.is_ascii_digit());
+            numbers.extend(part[..part.len() - rest.len()].parse::<u64>().ok());
+            if !rest.is_empty() || part.is_empty() {
+                cut = true;
+                break;
+            }
+        }
+        (!numbers.is_empty()).then_some(Self { numbers, cut })
+    }
+
+    /// Returns the number at a place. 1.7 and 1.7.0 are the same version, but
+    /// nobody knows what `1.7rc1` has there.
+    fn get(&self, at: usize) -> Option<u64> {
+        match self.numbers.get(at) {
+            Some(number) => Some(*number),
+            None => (!self.cut).then_some(0),
+        }
+    }
+}
+
 fn tag_from_latest_redirect(repo: &str, location: &str) -> Option<String> {
     let prefix = format!("https://github.com/{repo}/releases/tag/");
     let encoded = location.strip_prefix(&prefix)?;
@@ -598,11 +659,46 @@ mod tests {
 
     use super::{
         Asset, Release, download_asset, fetch_releases, installed_matches_tag, latest_release_tag,
-        latest_release_url, parse_releases, releases_url, token,
+        latest_release_url, parse_releases, releases_url, tag_is_older, token,
     };
     use crate::http::Client;
     use crate::process::{Output, Runner};
     use crate::runtime::Env;
+
+    #[test]
+    fn a_tag_is_older_only_when_its_numbers_say_so() {
+        for (tag, installed) in [
+            ("v0.47.0", "0.48.0"),
+            ("v0.9.0", "0.10.0"),
+            ("rust-v1.2.3", "1.2.4"),
+            ("1.2", "1.3.1"),
+            ("v1.7", "1.7.1"),
+            ("3.4", "3.5a"),
+            ("v10.1", "10.2p1"),
+            ("v1.6", "1.7rc1"),
+            ("20261014-225501-afb13a88", "20261225-141317-a5ec6793"),
+            ("20261225-083658-72b9218a", "20261225-141317-a5ec6793"),
+        ] {
+            assert!(tag_is_older(tag, installed), "{tag} {installed}");
+            assert!(!tag_is_older(installed, tag), "{installed} {tag}");
+        }
+        for (tag, installed) in [
+            ("v1.2.3", "1.2.3"),
+            // Publishers write the same version in different ways.
+            ("v1.2", "1.2.0"),
+            ("v1.2.3", "1.2.3-dev"),
+            ("3.5", "3.5a"),
+            ("3.5a", "3.5"),
+            ("v1.7rc1", "1.7.1"),
+            ("20261225-141317-5fec6793", "20261225-141317-a5ec6793"),
+            ("nightly", "1.2.3"),
+            ("v1.2.3", "unknown"),
+            ("v1.2.3", ""),
+            ("20261225-141317-12345678", "20261225-141317-a5ec6793"),
+        ] {
+            assert!(!tag_is_older(tag, installed), "{tag} {installed}");
+        }
+    }
 
     #[test]
     fn parse_releases_keeps_only_safe_release_identity_and_assets() {

@@ -26,6 +26,7 @@ use crate::method;
 use crate::platform::RuntimeEnv;
 use crate::process::{self, Runner};
 use crate::release_asset::AssetKind;
+use crate::release_folder;
 use crate::runtime::{Env, Roots};
 use crate::stamp;
 use crate::standalone_layout;
@@ -62,24 +63,28 @@ pub(crate) fn install_with_prefetch(
                 &entry.name,
                 &entry.cmd,
             ),
+            replaced_method: manifest::read(&manifest::path(&context.roots.state_dir))?
+                .get(&entry.name)
+                .map(|row| row.method.clone())
+                .filter(|method| method != method::GITHUB_RELEASE),
             check_launch: !options.reinstall,
             mutation: Some(mutation),
         };
-        install_request(&request, &mut request_context)?
+        install_request(&request, &mut request_context)
     };
     cancellation::check()?;
-    // An unavailable asset or a release that does not start on this host
-    // deliberately leaves ownership untouched. A failed metadata check still records the retained command: the manifest is the
+    let outcome = match outcome {
+        // Such as a full disk while the release was staged.
+        Err(error) if !mutation.started() => failed(&error.to_string()),
+        outcome => outcome?,
+    };
+    // A release that was not installed leaves ownership untouched. A failed
+    // metadata check still records the retained command: the manifest is the
     // ownership record, while freshness lives in the stamp, which that path
     // leaves stale so the next run retries.
-    let kept_previous = matches!(
-        outcome.warning,
-        Some(
-            ItemReason::ReleaseAssetUnavailable
-                | ItemReason::ReleaseRefused
-                | ItemReason::ReleaseCannotStart
-        )
-    );
+    let kept_previous = outcome.warning.is_some_and(|reason| {
+        reason.installed_nothing() && reason != ItemReason::ReleaseMetadataUnavailable
+    });
     if !outcome.failed && !kept_previous {
         // Ordering matters: write the manifest record BEFORE refreshing the
         // TTL stamp. If a crash/SIGINT lands between the two writes, the next
@@ -95,12 +100,24 @@ pub(crate) fn install_with_prefetch(
             stamp::remote_touch(&stamp_path, options.now)?;
         }
     }
+    let started = mutation.started();
     let _ = mutation.resolve(outcome.changed)?;
 
     if outcome.failed {
         return Ok(Item::failed(
             entry.name.clone(),
-            outcome.warning.unwrap_or(ItemReason::InstallFailed),
+            outcome.warning.unwrap_or(if started {
+                ItemReason::InstallFailed
+            } else {
+                ItemReason::InstallNotStarted
+            }),
+            outcome.detail,
+        ));
+    }
+    if outcome.warning == Some(ItemReason::NotInReleaseFolder) {
+        return Ok(Item::current(
+            entry.name.clone(),
+            ItemReason::NotInReleaseFolder,
             outcome.detail,
         ));
     }
@@ -165,6 +182,10 @@ where
     R: Runner + Sync,
 {
     cancellation::check()?;
+    if context.client.is_local() {
+        // Nothing to overlap, and stamps say nothing about a folder.
+        return Ok(Prefetch::default());
+    }
     let candidates = prefetch_candidates(entries, context.roots, options);
     if candidates.is_empty() {
         return Ok(Prefetch::default());
@@ -338,6 +359,8 @@ pub(crate) struct RequestContext<'a, R: Runner> {
     pub(crate) options: Options,
     pub(crate) prefetch: &'a Prefetch,
     pub(crate) prior_release: bool,
+    /// The other method that installed the current command, if there is one.
+    pub(crate) replaced_method: Option<String>,
     /// Whether an installed command is kept when the new one does not start.
     pub(crate) check_launch: bool,
     pub(crate) mutation: Option<&'a mut MutationIntent>,
@@ -364,6 +387,16 @@ pub(crate) fn install_request(
     context: &mut RequestContext<'_, impl Runner>,
 ) -> Result<ReleaseOutcome> {
     cancellation::check()?;
+    // A release folder is asked every time and leaves no trace of a check: what
+    // it holds says nothing about GitHub, and what was learned from GitHub says
+    // nothing about the folder.
+    let local = context.client.is_local();
+    // An install root of another method does not become a release because its
+    // command has the same version. The next update would take the root for one.
+    let replaces_root = context
+        .replaced_method
+        .as_deref()
+        .is_some_and(method::is_symlink_install_root);
     let stamp_path = stamp::remote_path(&context.roots.state_dir, request.name, "release");
     // Marker repair precedes every fast return. Existing installs can therefore
     // gain durable archive ownership without a download, while read-only
@@ -401,6 +434,8 @@ pub(crate) fn install_request(
     // marked this is false and the shortcuts apply again.
     let adopting = standalone == standalone_layout::Standalone::Adoptable;
     if !adopting
+        && !local
+        && !replaces_root
         && process::executable_path(request.public_bin)
         && (stamp::remote_fresh(&stamp_path, context.options.freshness())
             || checked_this_run(&stamp_path, context.options))
@@ -471,6 +506,7 @@ pub(crate) fn install_request(
     cancellation::check()?;
 
     let redirect_confirms_current = !adopting
+        && !replaces_root
         && ((context.prefetch.is_current(request.name)
             && (!context.prior_release
                 || (current_version.is_some()
@@ -510,7 +546,9 @@ pub(crate) fn install_request(
     let releases = if let Some(releases) = context.prefetch.releases(request.repo) {
         releases
     } else {
-        fetched_releases = match cached_releases(request.repo, context.roots, context.options)
+        fetched_releases = match (!local)
+            .then(|| cached_releases(request.repo, context.roots, context.options))
+            .flatten()
             .map(Ok)
             .unwrap_or_else(|| {
                 fetch_releases_with_prefetch_token(
@@ -522,6 +560,10 @@ pub(crate) fn install_request(
                 )
             }) {
             Ok(releases) => releases,
+            Err(crate::Error::Io(error)) if release_folder::is_not_in_folder(&error) => {
+                return not_in_folder(request, context, current_version.as_deref());
+            }
+            Err(error) if local => return Ok(failed(&error.to_string())),
             Err(error) => {
                 let failure = github::fetch_failure(&error);
                 if process::executable_path(request.public_bin) && !context.options.reinstall {
@@ -587,6 +629,7 @@ pub(crate) fn install_request(
     if let Some(latest) = github_release::latest_stable(releases) {
         if !context.options.reinstall
             && !adopting
+            && !replaces_root
             && current_version
                 .as_deref()
                 .is_some_and(|current| github::installed_matches_tag(current, &latest.tag))
@@ -617,7 +660,31 @@ pub(crate) fn install_request(
                 // has upserted the manifest record, so that a crash
                 // between manifest and stamp can never leave a fresh
                 // stamp paired with a stale or missing manifest entry.
-                stamp: true,
+                stamp: !local,
+            });
+        }
+        // GitHub's latest release is what its publisher wants everybody to
+        // have, whatever its number is. A folder can simply be old.
+        let installed = (local && !context.options.reinstall)
+            .then(|| {
+                current_version.clone().or_else(|| {
+                    command_elsewhere(request, context)
+                        .and_then(|_| process::dep_version(context.runner, request.cmd))
+                })
+            })
+            .flatten();
+        if let Some(current) =
+            installed.filter(|current| github::tag_is_older(&latest.tag, current))
+        {
+            return Ok(ReleaseOutcome {
+                changed: false,
+                failed: false,
+                warning: Some(ItemReason::ReleaseFolderOlder),
+                detail: format!(
+                    "keeping {current}; the release folder has the older {}",
+                    latest.tag
+                ),
+                stamp: false,
             });
         }
     }
@@ -625,8 +692,17 @@ pub(crate) fn install_request(
         github_release::select(request.cmd, releases, context.runtime_env, context.runner)
     else {
         cancellation::check()?;
-        github::invalidate_release_checks(&context.roots.state_dir, request.name)?;
-        if context.prior_release
+        if !local {
+            github::invalidate_release_checks(&context.roots.state_dir, request.name)?;
+        }
+        let latest = github_release::latest_stable(releases);
+        let same_version = replaces_root
+            && latest
+                .zip(current_version.as_deref())
+                .is_some_and(|(latest, current)| {
+                    github::installed_matches_tag(current, &latest.tag)
+                });
+        if (context.prior_release || same_version)
             && !context.options.reinstall
             && process::executable_path(request.public_bin)
         {
@@ -636,8 +712,7 @@ pub(crate) fn install_request(
             // release. Keep ownership and post obligations unchanged, and let
             // the next update recheck instead of stamping this as current.
             if let Some(version) = current_version {
-                let latest = github_release::latest_stable(releases)
-                    .map_or("latest release", |release| release.tag.as_str());
+                let latest = latest.map_or("latest release", |release| release.tag.as_str());
                 return Ok(ReleaseOutcome {
                     changed: false,
                     failed: false,
@@ -699,7 +774,9 @@ pub(crate) fn install_request(
     // that. A warning needs a release that is already owned, or a standalone
     // install that no method owns yet. Otherwise this is a method change, which
     // must fail so that the other method keeps its command and manifest row.
-    let replaces_command = context.check_launch && process::executable_path(request.public_bin);
+    let elsewhere = command_elsewhere(request, context);
+    let replaces_command = context.check_launch
+        && (process::executable_path(request.public_bin) || elsewhere.is_some());
     let obstacle_path = stamp::remote_path(&context.roots.state_dir, request.name, "refused");
     let kept = current_version
         .clone()
@@ -721,7 +798,7 @@ pub(crate) fn install_request(
             stamp: false,
         }
     };
-    if replaces_command {
+    if replaces_command && !local {
         if let Some(obstacle) = launch_probe::recent(
             &obstacle_path,
             &selection.tag,
@@ -731,7 +808,11 @@ pub(crate) fn install_request(
             return Ok(keep(&obstacle));
         }
     }
-    let asset_token = github_token(&env, context);
+    let asset_token = if local {
+        None
+    } else {
+        github_token(&env, context)
+    };
     let bytes = match github::download_asset(
         context.client,
         &selection.url,
@@ -739,6 +820,7 @@ pub(crate) fn install_request(
         asset_token.as_deref(),
     ) {
         Ok(bytes) => bytes,
+        Err(error) if local => return Ok(failed(&error.to_string())),
         Err(_)
             if adopting
                 && !context.options.reinstall
@@ -789,6 +871,7 @@ pub(crate) fn install_request(
                 asset_token.as_deref(),
             ) {
                 Ok(checksum_bytes) => checksum_bytes,
+                Err(error) if local => return Ok(failed(&error.to_string())),
                 Err(_) => {
                     // The checksum asset was advertised in the release JSON
                     // but not retrievable. No install ran (we are NOT going
@@ -847,7 +930,9 @@ pub(crate) fn install_request(
             let args = &process::version_args(request.cmd)[..1];
             // A launcher in front of an archive's command may set up what the
             // command needs, so compare the commands themselves.
-            let old = if is_archive(asset_kind) {
+            let old = if elsewhere.is_some() {
+                elsewhere
+            } else if is_archive(asset_kind) {
                 github_release_install::replaced_by_archive(
                     &context.roots.state_dir,
                     &context.roots.install_dir,
@@ -873,6 +958,9 @@ pub(crate) fn install_request(
         Ok(())
     });
     if let Some(obstacle) = met {
+        if local {
+            return Ok(keep(&obstacle));
+        }
         launch_probe::remember(
             &obstacle_path,
             &selection.tag,
@@ -890,6 +978,10 @@ pub(crate) fn install_request(
     }
     published?;
     launch_probe::forget(&obstacle_path);
+    if local {
+        // An older answer from GitHub would take the new version back.
+        github::invalidate_release_checks(&context.roots.state_dir, request.name)?;
+    }
     if !is_archive(asset_kind) {
         clear_archive_bin_links(context, request);
     }
@@ -915,8 +1007,57 @@ pub(crate) fn install_request(
         changed: true,
         failed: false,
         warning: None,
-        detail,
-        stamp: true,
+        detail: if local {
+            format!("{detail} (release folder)")
+        } else {
+            detail
+        },
+        stamp: !local,
+    })
+}
+
+/// Returns the working command of another method that is not at the public path,
+/// as with packages.
+fn command_elsewhere(
+    request: &ReleaseRequest<'_>,
+    context: &RequestContext<'_, impl Runner>,
+) -> Option<PathBuf> {
+    (context.replaced_method.is_some() && !process::executable_path(request.public_bin))
+        .then(|| context.runner.path(request.cmd))
+        .flatten()
+}
+
+/// Keeps a command that the release folder has no release of. A missing one is
+/// a failure, because nothing else may provide it.
+fn not_in_folder(
+    request: &ReleaseRequest<'_>,
+    context: &mut RequestContext<'_, impl Runner>,
+    current_version: Option<&str>,
+) -> Result<ReleaseOutcome> {
+    if !process::executable_path(request.public_bin)
+        && command_elsewhere(request, context).is_none()
+    {
+        return Ok(failed("not installed and not in the release folder"));
+    }
+    if context.prior_release {
+        cancellation::check()?;
+        if let Some(mutation) = context.mutation.as_deref_mut() {
+            mutation.begin()?;
+        }
+        link_existing_extras(context.roots, request.name)?;
+        if let Some(mutation) = context.mutation.as_deref_mut() {
+            let _ = mutation.resolve(false)?;
+        }
+    }
+    Ok(ReleaseOutcome {
+        changed: false,
+        failed: false,
+        warning: Some(ItemReason::NotInReleaseFolder),
+        detail: format!(
+            "{} (not in the release folder)",
+            current_version.unwrap_or("kept")
+        ),
+        stamp: false,
     })
 }
 
@@ -1026,7 +1167,12 @@ fn fetch_releases_with_prefetch_token(
     client: &dyn Client,
     prefetch: &Prefetch,
 ) -> Result<Vec<github::Release>> {
-    github::fetch_releases_with_token(repo, client, prefetch.token(env, runner))
+    let token = if client.is_local() {
+        None
+    } else {
+        prefetch.token(env, runner)
+    };
+    github::fetch_releases_with_token(repo, client, token)
 }
 
 fn github_token(env: &impl Env, context: &RequestContext<'_, impl Runner>) -> Option<String> {

@@ -29,6 +29,9 @@ pub(crate) fn canonicalizes_github_name(method: &str) -> bool {
     matches!(method, GITHUB | GITHUB_REPO | GITHUB_RELEASE)
 }
 
+/// What downloads from GitHub. A release folder does without it.
+pub(crate) const DOWNLOAD_TOOL: &str = "curl";
+
 pub(crate) fn is_external(method: &str) -> bool {
     EXTERNAL.contains(&method)
 }
@@ -56,12 +59,12 @@ pub(crate) fn requires_external_plan(method: &str) -> bool {
 pub(crate) fn prerequisite(method: &str, include_bare_github: bool) -> Option<ToolRequirement> {
     match method {
         GITHUB if include_bare_github => Some(ToolRequirement {
-            command: "curl",
+            command: DOWNLOAD_TOOL,
             reason: "GitHub release metadata and downloads",
         }),
         GITHUB => None,
         GITHUB_RELEASE => Some(ToolRequirement {
-            command: "curl",
+            command: DOWNLOAD_TOOL,
             reason: "GitHub release metadata and downloads",
         }),
         GITHUB_REPO => Some(ToolRequirement {

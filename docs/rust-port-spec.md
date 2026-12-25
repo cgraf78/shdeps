@@ -437,6 +437,7 @@ Runtime environment variables:
 | `SHDEPS_AUTO_EPEL` | `0` unless caller sets | dnf CRB/EPEL automation gate |
 | `GH_TOKEN` | unset | Preferred GitHub auth token for runtime GitHub API and asset calls |
 | `GITHUB_TOKEN` | unset | GitHub auth token fallback for runtime GitHub API and asset calls |
+| `SHDEPS_RELEASE_DIR` | unset | Absolute path of a local folder that replaces GitHub for all releases; see [Release folder](#release-folder) |
 | `SHDEPS_GITHUB_TOKEN_FILE` | unset | File whose first line is the GitHub auth token when neither variable is set |
 
 Dynamic repo override:
@@ -1020,6 +1021,45 @@ Behavior:
   payload data overwritten or later mistaken for shdeps-owned state.
 - Extras are discovered and linked from extracted installs.
 
+### Release folder
+
+With `SHDEPS_RELEASE_DIR` set and not empty, every release request of `update`,
+`self-update`, `list`, `check`, `prune`, and the hook helper MUST be answered from
+that folder:
+
+```text
+SHA256SUMS                          "<64 hex digits>  <relative path>" lines
+<owner>/<repo>/releases.json        reply of the releases API
+<owner>/<repo>/<tag>/<asset name>   assets
+```
+
+`<owner>/<repo>` is the configured name, whatever name the addresses in
+`releases.json` have.
+
+- The command MUST stop with exit status 1 before any change when the path is
+  relative, is not a real directory, or `SHA256SUMS` is missing, empty, or
+  malformed, and when another user owns or can write to either of them.
+- Every file MUST be checked against its line in `SHA256SUMS` in the same bytes
+  that are used. Links and files without a line are refused. Such a file fails
+  its own dependency only.
+- There MUST NOT be a fallback, neither to GitHub nor to the folder. No token is
+  looked up, and `curl` is not a prerequisite.
+- Freshness stamps, cached release lists, cached methods, and records of
+  releases that did not start MUST NOT be written, and only the cached method is
+  read, as a hint for a dependency that the folder does not have. An installed
+  release removes the stamps and the cached list, so that an older answer of
+  GitHub cannot undo it.
+- A dependency without an entry keeps its command and its method. Without an
+  installed command it fails.
+- A release whose leading version numbers are lower than those of the installed
+  command, whatever method installed it, is kept back with a warning.
+  `--reinstall` overrides that.
+- `update` fails when the folder holds a damaged release of shdeps itself.
+- `update` and `self-update` MUST name the folder on stderr, in quiet mode too.
+  An update that a hook runs does not repeat it.
+
+All other rules of `github:release` and of `self-update` apply unchanged.
+
 ### `cargo`
 
 Behavior:
@@ -1189,6 +1229,16 @@ cleanup failure mid-transition (e.g., chmod the old install root read-only after
 swap) and asserts: (1) `shdeps check <name>` reports installed against the new
 method, (2) `shdeps update` re-attempts cleanup on next run, (3) no manifest
 corruption.
+
+A release install that changed nothing (metadata unavailable, no asset, a
+damaged asset, a release that does not start, a full disk while staging) MUST
+leave the old method's manifest row, files, and command alone, and MUST close the
+journal that this run opened. An installed command of another method is not the
+release, even when it reports the same version, if that method has an install
+root of its own. While a journal for a change to
+`github:release` is open and no release metadata can be had, a bare `github`
+entry MUST resolve to `github:release`, because nothing else can finish the
+change.
 
 ## Orphans And Prune
 
