@@ -261,6 +261,11 @@ pub struct Summary {
     pub items: Vec<Item>,
     /// Dependencies whose install or post hook failed.
     pub failed: Vec<String>,
+    /// How many of those are not active in this host's configuration.
+    ///
+    /// Their interrupted method change still needs a person. Totals that
+    /// start from the active dependencies must add them.
+    pub unconfigured_failures: usize,
     /// Failure details keyed by dependency name.
     ///
     /// Install failures already carry detail on their `Item`; post-hook
@@ -755,12 +760,17 @@ where
                 .map(|fingerprint| (entry.name.clone(), fingerprint))
         })
         .collect::<Result<HashMap<_, _>>>()?;
-    for pending in update_transition::recover_pending_transitions(
+    let mut refused = Vec::new();
+    for pending in update_transition::recover_pending_transitions_with(
         &recovery_entries,
         &custom_fingerprints,
         context.manifest_path,
         context.roots,
         Some((context.pkg_mgr, context.env.is_android())),
+        |transition| {
+            refused.push(transition);
+            Ok(())
+        },
     )? {
         let old = pending.old().clone();
         let leftover = with_old_repo_checkout_lock(Some(&old), context, |repo_root| {
@@ -795,18 +805,52 @@ where
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
 
-    // An unsupported identity handoff fails only the dependencies involved.
-    // Aborting the whole run would freeze every unrelated dependency on
-    // unattended (cron) hosts until an operator prunes the old identity by
-    // hand. The blocked entries are removed from this run entirely so no
-    // installer, transition, or post hook can treat the old command as their
-    // own proof; the failure still makes the run exit nonzero.
-    let blocked = update_transition::identity_handoff_conflicts(
+    // An unsupported identity handoff or a refused method change fails only the
+    // dependencies involved. Aborting the whole run would freeze every
+    // unrelated dependency on unattended (cron) hosts until an operator prunes
+    // the old identity or resolves the record by hand. The blocked entries are
+    // removed from this run entirely so no installer, transition, or post hook
+    // can treat the old command as their own proof; the failure still makes
+    // the run exit nonzero.
+    let mut blocked = update_transition::identity_handoff_conflicts(
         manifest,
         entries,
         context.env,
         context.pkg_mgr,
     );
+    for transition in refused {
+        // The dependency may be gone from this host's configuration, which is
+        // one reason for the refusal. Report it all the same: its half-done
+        // change stays until someone resolves it.
+        if !managed.contains(&transition.name) {
+            let item = Item::failed(
+                transition.name.clone(),
+                ItemReason::Other,
+                transition.reason.clone(),
+            );
+            progress.item(group_for_method(&transition.target_method), &item)?;
+            summary.failed.push(transition.name.clone());
+            summary.items.push(item);
+            summary.unconfigured_failures += 1;
+        }
+        // The half-done install may have left its new command behind. Another
+        // dependency must not take that for proof of its own install; the old
+        // command is still in the manifest and checked above.
+        for entry in entries.iter().filter(|entry| {
+            !entry.cmd.is_empty()
+                && entry.cmd == transition.target_cmd
+                && entry.name != transition.name
+                && active(entry, context.env)
+        }) {
+            blocked.entry(entry.name.clone()).or_insert_with(|| {
+                format!(
+                    "command `{}` belongs to the interrupted method change of {}; resolve that first",
+                    entry.cmd, transition.name
+                )
+            });
+        }
+        blocked.insert(transition.name, transition.reason);
+    }
     let unblocked_entries;
     let entries = if blocked.is_empty() {
         entries
@@ -6325,6 +6369,111 @@ post() { printf 'post\n' > "$SHDEPS_STATE_DIR/jq-post"; }
         (fixture, manifest_path, old)
     }
 
+    /// Asserts that a run failed only `tool`, for a refused method change.
+    #[cfg(unix)]
+    fn assert_refused(result: crate::Result<Summary>, reason: &str) {
+        let summary = result.unwrap();
+        assert_eq!(summary.failed, ["tool"], "{summary:#?}");
+        let refused = summary
+            .items
+            .iter()
+            .filter(|item| item.name == "tool")
+            .collect::<Vec<_>>();
+        assert_eq!(refused.len(), 1, "{summary:#?}");
+        assert!(refused[0].failed && !refused[0].changed, "{summary:#?}");
+        assert!(refused[0].detail.contains(reason), "{summary:#?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn refused_method_change_does_not_stop_other_dependencies() {
+        // The installer of a method change failed, and someone then edited the
+        // configuration. The record can no longer be retried, but that must
+        // not freeze every other dependency of an unattended host.
+        let journal = parse_entry("tool|pkg|tool|-|-", None);
+        for (case, configured) in [
+            ("changed", Some("tool|custom|tool|-|-")),
+            ("other-host", Some("tool|pkg|tool|-|host:elsewhere")),
+            ("removed", None),
+        ] {
+            let (fixture, manifest_path, old) =
+                craft_installing_pkg_transition(&format!("refused-isolated-{case}"), &journal);
+            fixture.write_hook(
+                "tool",
+                "exists() { return 0; }\ninstall() { : >\"$SHDEPS_STATE_DIR/tool-ran\"; }\npost() { : >\"$SHDEPS_STATE_DIR/tool-ran\"; }\n",
+            );
+            fixture.write_hook(
+                "other",
+                "exists() { [[ -f \"$SHDEPS_STATE_DIR/other\" ]]; }\ninstall() { : >\"$SHDEPS_STATE_DIR/other\"; }\n",
+            );
+            let mut entries = vec![parse_entry("other|custom|other|-|-", None)];
+            entries.extend(configured.map(|line| parse_entry(line, None)));
+            let records = fixture.roots.state_dir.join(".method-transitions-v1");
+            let before = fs::read_dir(&records).unwrap().count();
+            let runner = FakeRunner::default();
+
+            // The second run finds the same record and must treat it alike.
+            for _ in 0..2 {
+                let result = run(
+                    &entries,
+                    &manifest::read(&manifest_path).unwrap(),
+                    &fixture.context(&manifest_path, &runner, "apt"),
+                    Options::default(),
+                );
+                assert_refused(result, "no longer matches configuration");
+            }
+
+            let manifest = manifest::read(&manifest_path).unwrap();
+            assert_eq!(
+                manifest.get("other").map(|row| row.method.as_str()),
+                Some(method::CUSTOM),
+                "{case}: the unrelated dependency is installed"
+            );
+            assert!(fixture.roots.state_dir.join("other").is_file(), "{case}");
+            assert_eq!(manifest.get("tool"), Some(&old), "{case}");
+            assert!(!fixture.roots.state_dir.join("tool-ran").exists(), "{case}");
+            assert!(
+                fixture.roots.install_dir.join("tool/bin/tool").is_file(),
+                "{case}: the old install stays"
+            );
+            assert_eq!(fs::read_dir(&records).unwrap().count(), before, "{case}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn refused_method_change_keeps_its_commands_from_a_renamed_dependency() {
+        // A rename while the record is refused must not take over a command
+        // of the unresolved change: neither the old one, nor the new one that
+        // the failed installer may have left behind.
+        for command in ["tool", "newtool"] {
+            let journal = parse_entry("tool|pkg|newtool|-|-", None);
+            let (fixture, manifest_path, old) =
+                craft_installing_pkg_transition(&format!("refused-renamed-{command}"), &journal);
+            fixture.write_hook(
+                "renamed",
+                "exists() { return 0; }\ninstall() { : >\"$SHDEPS_STATE_DIR/renamed-ran\"; }\n",
+            );
+
+            let summary = run(
+                &[parse_entry(&format!("renamed|custom|{command}|-|-"), None)],
+                &manifest::read(&manifest_path).unwrap(),
+                &fixture.context(&manifest_path, &FakeRunner::default(), "apt"),
+                Options::default(),
+            )
+            .unwrap();
+
+            let mut failed = summary.failed.clone();
+            failed.sort();
+            assert_eq!(failed, ["renamed", "tool"], "{summary:#?}");
+            assert!(!fixture.roots.state_dir.join("renamed-ran").exists());
+            assert_eq!(summary.unconfigured_failures, 1, "{summary:#?}");
+            let manifest = manifest::read(&manifest_path).unwrap();
+            assert_eq!(manifest.get("tool"), Some(&old));
+            assert!(manifest.get("renamed").is_none());
+        }
+    }
+
     #[test]
     #[cfg(unix)]
     fn package_transition_retry_rejects_changed_package_manager_before_any_query() {
@@ -6340,17 +6489,7 @@ post() { printf 'post\n' > "$SHDEPS_STATE_DIR/jq-post"; }
             Options::default(),
         );
 
-        let error = match result {
-            Ok(summary) => panic!(
-                "expected a fail-closed installer error, got success after queries {:?}: {summary:?}",
-                runner.calls()
-            ),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("installer"),
-            "unexpected error: {error}"
-        );
+        assert_refused(result, "package installer identity");
         assert!(
             runner.calls().is_empty(),
             "retry under a different manager must fail before any package query: {:?}",
@@ -6386,17 +6525,7 @@ post() { printf 'post\n' > "$SHDEPS_STATE_DIR/jq-post"; }
             Options::default(),
         );
 
-        let error = match result {
-            Ok(summary) => panic!(
-                "expected a fail-closed installer error, got success after queries {:?}: {summary:?}",
-                runner.calls()
-            ),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("installer"),
-            "unexpected error: {error}"
-        );
+        assert_refused(result, "package installer identity");
         assert!(
             runner.calls().is_empty(),
             "retry under a different runtime must fail before any package query: {:?}",
@@ -6433,17 +6562,7 @@ post() { printf 'post\n' > "$SHDEPS_STATE_DIR/jq-post"; }
             Options::default(),
         );
 
-        let error = match result {
-            Ok(summary) => panic!(
-                "expected a fail-closed installer error, got success after queries {:?}: {summary:?}",
-                runner.calls()
-            ),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("installer"),
-            "unexpected error: {error}"
-        );
+        assert_refused(result, "package installer identity");
         assert!(
             runner.calls().is_empty(),
             "a changed-manager proof must not be consulted: {:?}",

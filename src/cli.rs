@@ -2766,7 +2766,8 @@ fn update_counts(summary: &update::Summary, active_count: usize) -> UpdateCounts
         .iter()
         .collect::<std::collections::BTreeSet<_>>()
         .len();
-    let current = active_count.saturating_sub(changed + warnings + skipped + failed);
+    let current = (active_count + summary.unconfigured_failures)
+        .saturating_sub(changed + warnings + skipped + failed);
     UpdateCounts {
         changed,
         warnings,
@@ -3607,6 +3608,17 @@ mod tests {
     use crate::config::Entry;
     use crate::update::{GroupSummary, Item, ItemReason, Summary};
     use crate::version;
+
+    #[test]
+    fn a_failure_outside_the_configuration_does_not_hide_a_current_dependency() {
+        let summary = crate::update::Summary {
+            failed: vec!["gone".to_owned()],
+            unconfigured_failures: 1,
+            ..Default::default()
+        };
+        let counts = super::update_counts(&summary, 1);
+        assert_eq!((counts.failed, counts.current), (1, 1));
+    }
 
     #[test]
     fn quiet_update_still_reports_a_refused_self_update() {
