@@ -994,6 +994,10 @@ impl BashCustomProbe {
         let mut command = self.command(INSTALL_SCRIPT, name, &hook);
         command.arg(if reinstall { "1" } else { "0" });
         apply_hook_env(&mut command, roots, name, "install", self, txn);
+        command.env(
+            crate::launch_probe::HOOK_REINSTALL_ENV,
+            if reinstall { "1" } else { "0" },
+        );
         let output = match run_mutating_hook_command(
             command,
             &roots.state_dir,
@@ -1168,6 +1172,25 @@ fn read_regular_fingerprint_input(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+/// Returns the line by which a hook's helper tells the update why it failed.
+///
+/// [`safe_hook_detail`] accepts only plain words, so that no hook can put an
+/// address or a credential into the summary. This keeps to that: a path is
+/// reduced to its last name, and other special characters are left out.
+pub(crate) fn warning_line(detail: &str) -> String {
+    let words = detail
+        .split_whitespace()
+        .filter_map(|word| word.rsplit('/').find(|name| !name.is_empty()))
+        .map(|word| {
+            word.chars()
+                .map(|character| if character == ';' { ',' } else { character })
+                .filter(|character| safe_hook_character(*character))
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    format!("{HOOK_WARNING_PREFIX}{}", words.join(" "))
+}
+
 fn failed_hook_detail(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     text.lines()
@@ -1197,10 +1220,12 @@ fn safe_hook_detail(detail: &str) -> bool {
     {
         return false;
     }
-    detail.chars().all(|character| {
-        character.is_ascii_alphanumeric()
-            || matches!(character, ' ' | '-' | '_' | '.' | ':' | ',' | '(' | ')')
-    })
+    detail.chars().all(safe_hook_character)
+}
+
+fn safe_hook_character(character: char) -> bool {
+    character.is_ascii_alphanumeric()
+        || matches!(character, ' ' | '-' | '_' | '.' | ':' | ',' | '(' | ')')
 }
 
 fn apply_hook_env(
@@ -1506,6 +1531,21 @@ mod tests {
         fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
             Err(std::io::Error::other("injected hook read failure"))
         }
+    }
+
+    #[test]
+    fn warning_line_passes_a_reason_with_paths_and_quotes() {
+        let line = super::warning_line(
+            "keeping 1.0.0; v2.0.0 cannot start on this system: \
+             /lib64/libc.so.6: version `GLIBC_2.39' not found",
+        );
+        assert_eq!(
+            super::failed_hook_detail(format!("other\n{line}\n").as_bytes()),
+            "keeping 1.0.0, v2.0.0 cannot start on this system: \
+             libc.so.6: version GLIBC_2.39 not found"
+        );
+        // An address stays out, whatever is left of it.
+        assert!(!super::warning_line("at https://host.example/x?key=1").contains("host.example"));
     }
 
     #[test]

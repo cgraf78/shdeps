@@ -677,6 +677,27 @@ fn installed_payload(install_base: &Path, name: &str, public: &Path, cmd: &str) 
     find_binary(&install_base.join(name), cmd, false)
 }
 
+/// Returns the program that installing an archive as `name` replaces: the
+/// payload of the installed one, which a launcher may front, or else the public
+/// command, unless `install_archive` preserves it as a client's launcher.
+///
+/// `other_method` says that another method owns the public command, which goes
+/// away with that method.
+pub(crate) fn replaced_by_archive(
+    state_dir: &Path,
+    install_base: &Path,
+    public: &Path,
+    name: &str,
+    cmd: &str,
+    other_method: bool,
+) -> Option<PathBuf> {
+    installed_payload(install_base, name, public, cmd).or_else(|| {
+        let link = fs::symlink_metadata(public).is_ok_and(|metadata| metadata.is_symlink());
+        let replaced = link && !is_foreign_launcher(state_dir, install_base, name, public);
+        (other_method || replaced).then(|| public.to_path_buf())
+    })
+}
+
 /// Installs a raw standalone release binary to an exact caller-owned path.
 ///
 /// Like every `install_*_to` helper, this calls `ready` with the complete

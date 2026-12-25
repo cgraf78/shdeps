@@ -20,7 +20,7 @@ use crate::github_release_install;
 use crate::hooks::MutationIntent;
 use crate::http::Client;
 use crate::jobs;
-use crate::launch_probe;
+use crate::launch_probe::{self, Obstacle};
 use crate::manifest::{self, ManifestEntry};
 use crate::method;
 use crate::platform::RuntimeEnv;
@@ -62,19 +62,23 @@ pub(crate) fn install_with_prefetch(
                 &entry.name,
                 &entry.cmd,
             ),
+            check_launch: !options.reinstall,
             mutation: Some(mutation),
         };
         install_request(&request, &mut request_context)?
     };
     cancellation::check()?;
-    // An unavailable asset or a release that the host refuses to start
-    // deliberately leaves ownership untouched. A failed
-    // metadata check still records the retained command: the manifest is the
+    // An unavailable asset or a release that does not start on this host
+    // deliberately leaves ownership untouched. A failed metadata check still records the retained command: the manifest is the
     // ownership record, while freshness lives in the stamp, which that path
     // leaves stale so the next run retries.
     let kept_previous = matches!(
         outcome.warning,
-        Some(ItemReason::ReleaseAssetUnavailable | ItemReason::ReleaseRefused)
+        Some(
+            ItemReason::ReleaseAssetUnavailable
+                | ItemReason::ReleaseRefused
+                | ItemReason::ReleaseCannotStart
+        )
     );
     if !outcome.failed && !kept_previous {
         // Ordering matters: write the manifest record BEFORE refreshing the
@@ -93,6 +97,13 @@ pub(crate) fn install_with_prefetch(
     }
     let _ = mutation.resolve(outcome.changed)?;
 
+    if outcome.failed {
+        return Ok(Item::failed(
+            entry.name.clone(),
+            outcome.warning.unwrap_or(ItemReason::InstallFailed),
+            outcome.detail,
+        ));
+    }
     if let Some(reason) = outcome.warning {
         return Ok(Item::warning(
             entry.name.clone(),
@@ -101,14 +112,10 @@ pub(crate) fn install_with_prefetch(
             false,
         ));
     }
-    Ok(match (outcome.failed, outcome.changed) {
-        (true, _) => Item::failed(
-            entry.name.clone(),
-            ItemReason::InstallFailed,
-            outcome.detail,
-        ),
-        (false, true) => Item::changed(entry.name.clone(), ItemReason::Installed, outcome.detail),
-        (false, false) => Item::current(entry.name.clone(), ItemReason::Installed, outcome.detail),
+    Ok(if outcome.changed {
+        Item::changed(entry.name.clone(), ItemReason::Installed, outcome.detail)
+    } else {
+        Item::current(entry.name.clone(), ItemReason::Installed, outcome.detail)
     })
 }
 
@@ -331,13 +338,16 @@ pub(crate) struct RequestContext<'a, R: Runner> {
     pub(crate) options: Options,
     pub(crate) prefetch: &'a Prefetch,
     pub(crate) prior_release: bool,
+    /// Whether an installed command is kept when the new one does not start.
+    pub(crate) check_launch: bool,
     pub(crate) mutation: Option<&'a mut MutationIntent>,
 }
 
 pub(crate) struct ReleaseOutcome {
     pub(crate) changed: bool,
     pub(crate) failed: bool,
-    /// A usable installation was retained without confirming it current.
+    /// Why a usable installation was retained without confirming it current.
+    /// Together with `failed`, why the installation of another method stays.
     pub(crate) warning: Option<ItemReason>,
     pub(crate) detail: String,
     /// True when the caller should refresh the TTL stamp after writing the
@@ -684,43 +694,41 @@ pub(crate) fn install_request(
             "release asset format changed; manual layout migration is required",
         ));
     }
-    // A command that is already here must survive a host that refuses to start
-    // the new release (see `launch_probe`). An explicit reinstall overrides
+    // A command that is already here must survive a new release that does not
+    // start on this host (see `launch_probe`). An explicit reinstall overrides
     // that. A warning needs a release that is already owned, or a standalone
     // install that no method owns yet. Otherwise this is a method change, which
     // must fail so that the other method keeps its command and manifest row.
-    let replaces_command =
-        !context.options.reinstall && process::executable_path(request.public_bin);
-    let refusal_path = stamp::remote_path(&context.roots.state_dir, request.name, "refused");
+    let replaces_command = context.check_launch && process::executable_path(request.public_bin);
+    let obstacle_path = stamp::remote_path(&context.roots.state_dir, request.name, "refused");
     let kept = current_version
         .clone()
         .unwrap_or_else(|| "the installed version".to_owned());
-    let owned = context.prior_release
-        || (adopting
-            && manifest::read(&manifest::path(&context.roots.state_dir))?
-                .get(request.name)
-                .is_none());
-    let refusal = |sha256: &str| {
-        let detail = launch_probe::detail(&kept, &selection.tag, sha256, "update again");
-        if !owned {
-            return failed(&detail);
-        }
+    let recorded = manifest::read(&manifest::path(&context.roots.state_dir))?
+        .get(request.name)
+        .is_some();
+    let owned = context.prior_release || (adopting && !recorded);
+    let keep = |obstacle: &Obstacle| {
+        let detail = launch_probe::detail(&kept, &selection.tag, obstacle, "update again");
         ReleaseOutcome {
             changed: false,
-            failed: false,
-            warning: Some(ItemReason::ReleaseRefused),
+            failed: !owned,
+            warning: Some(match obstacle {
+                Obstacle::Refused { .. } => ItemReason::ReleaseRefused,
+                Obstacle::CannotStart { .. } => ItemReason::ReleaseCannotStart,
+            }),
             detail,
             stamp: false,
         }
     };
     if replaces_command {
-        if let Some(sha256) = launch_probe::recent_refusal(
-            &refusal_path,
+        if let Some(obstacle) = launch_probe::recent(
+            &obstacle_path,
             &selection.tag,
             context.options.now,
             context.runner,
         ) {
-            return Ok(refusal(&sha256));
+            return Ok(keep(&obstacle));
         }
     }
     let asset_token = github_token(&env, context);
@@ -833,12 +841,26 @@ pub(crate) fn install_request(
         }
     }
     cancellation::check()?;
-    let mut refused = None;
+    let mut met = None;
     let published = publish(asset_kind, request, context.roots, &bytes, |staged| {
         if replaces_command {
             let args = &process::version_args(request.cmd)[..1];
-            if let Some(sha256) = launch_probe::refused(context.runner, staged, args)? {
-                refused = Some(sha256);
+            // A launcher in front of an archive's command may set up what the
+            // command needs, so compare the commands themselves.
+            let old = if is_archive(asset_kind) {
+                github_release_install::replaced_by_archive(
+                    &context.roots.state_dir,
+                    &context.roots.install_dir,
+                    request.public_bin,
+                    request.name,
+                    request.cmd,
+                    recorded && !context.prior_release,
+                )
+            } else {
+                Some(request.public_bin.to_path_buf())
+            };
+            met = launch_probe::obstacle(context.runner, staged, old.as_deref(), args)?;
+            if met.is_some() {
                 return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
             }
         }
@@ -850,15 +872,24 @@ pub(crate) fn install_request(
         }
         Ok(())
     });
-    if let Some(sha256) = refused {
-        launch_probe::remember(&refusal_path, &selection.tag, &sha256, context.options.now);
+    if let Some(obstacle) = met {
+        launch_probe::remember(
+            &obstacle_path,
+            &selection.tag,
+            &obstacle,
+            context.options.now,
+        );
         // A stamp from an earlier check must not report the kept version as
         // fresh while the newer one waits.
-        github::invalidate_release_checks(&context.roots.state_dir, request.name)?;
-        return Ok(refusal(&sha256));
+        if owned {
+            github::invalidate_release_checks(&context.roots.state_dir, request.name)?;
+        } else {
+            github::invalidate_release_check(&context.roots.state_dir, request.name)?;
+        }
+        return Ok(keep(&obstacle));
     }
     published?;
-    launch_probe::forget(&refusal_path);
+    launch_probe::forget(&obstacle_path);
     if !is_archive(asset_kind) {
         clear_archive_bin_links(context, request);
     }

@@ -391,8 +391,15 @@ If the system kills it or does not permit the launch, as endpoint security can
 do until the user approves a new binary, the installed version is kept with a
 non-fatal warning that names the SHA-256 to approve. If that command came from
 another method, the change to a release fails instead and the command stays.
+The installed version is also kept, with a warning that says what failed, when
+the new one cannot start on this system at all: it is built for another
+architecture, may not be executed, or needs a loader or library that is missing
+or too old here. A change from another method fails then too. If the installed
+program fails to start in the same way, it is replaced.
+A program that starts and then fails is installed.
 Runs without a terminal
-try a refused release again after six hours. First installations and
+try a refused or unstartable release again after six hours. First installations
+and
 .B \-\-reinstall
 skip this check.
 .TP

@@ -339,14 +339,24 @@ pub fn remove_cached_releases(state_dir: &Path, repo: &str) -> io::Result<()> {
 /// nor the incomplete asset list may hide a later upload behind the normal TTL.
 /// These are disposable freshness facts; installed ownership is never removed.
 pub(crate) fn invalidate_release_checks(state_dir: &Path, repo: &str) -> io::Result<()> {
-    for kind in [crate::method::GITHUB, "release"] {
-        match fs::remove_file(crate::stamp::remote_path(state_dir, repo, kind)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
+    remove_stamp(state_dir, repo, crate::method::GITHUB)?;
+    invalidate_release_check(state_dir, repo)?;
     remove_cached_releases(state_dir, repo)
+}
+
+/// Invalidates only the installer's freshness of a release.
+///
+/// While a change from another method waits, the resolver keeps its decision,
+/// so that the next runs report the same instead of falling silent.
+pub(crate) fn invalidate_release_check(state_dir: &Path, repo: &str) -> io::Result<()> {
+    remove_stamp(state_dir, repo, "release")
+}
+
+fn remove_stamp(state_dir: &Path, repo: &str, kind: &str) -> io::Result<()> {
+    match fs::remove_file(crate::stamp::remote_path(state_dir, repo, kind)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Resolves the runtime token used for GitHub API calls.

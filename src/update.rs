@@ -122,6 +122,9 @@ pub enum ItemReason {
     /// The owned release was kept because this system refused to start the
     /// newer one, usually until its user approves it.
     ReleaseRefused,
+    /// The owned release was kept because the newer one cannot start on this
+    /// system at all.
+    ReleaseCannotStart,
     /// An installed release was kept because its update check could not fetch
     /// release metadata (rate limit, outage), so it may be out of date.
     ReleaseMetadataUnavailable,
@@ -2304,6 +2307,7 @@ mod tests {
     use crate::process::{Output, Runner};
     use crate::runtime::Roots;
     use crate::stamp;
+    use crate::start_failure::Kind as StartFailureKind;
     use crate::update_transition;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10077,6 +10081,107 @@ version() { printf 'saw-pkg\n'; }
     }
 
     #[test]
+    fn update_github_release_keeps_the_working_command_when_the_new_binary_cannot_start() {
+        for archive in [true, false] {
+            let (fixture, mut runner, _) = refused_release_fixture("release-no-start", archive);
+            runner.refuses = None;
+            runner.cannot_start = vec![(b"new binary".to_vec(), StartFailureKind::Library)];
+            let public = fixture.roots.bin_dir.join("tool");
+            let manifest_path = manifest::path(&fixture.roots.state_dir);
+            let before = fs::read(&manifest_path).unwrap();
+            let options = Options {
+                force: true,
+                ..Options::default()
+            };
+
+            // Two starts, of the new and of the installed program. The next
+            // unattended runs only repeat the warning until six hours passed.
+            for (now, starts) in [(1_000_000, 2), (1_001_800, 2), (1_021_600, 4)] {
+                let item = update_refused_release(&fixture, &runner, Options { now, ..options });
+                assert_eq!(item.status, super::ItemStatus::Warning, "{item:?}");
+                assert_eq!(item.reason, super::ItemReason::ReleaseCannotStart);
+                assert_eq!(
+                    item.detail,
+                    "keeping 1.0.0; v2.0.0 cannot start on this system: no loader"
+                );
+                assert!(!item.changed);
+                assert_eq!(fs::read(&public).unwrap(), b"#!/bin/sh\n");
+                assert_eq!(fs::read(&manifest_path).unwrap(), before);
+                assert_eq!(launches(&runner), starts, "now={now}");
+            }
+
+            // The next release starts and replaces it, here by the same tag.
+            runner.cannot_start.clear();
+            runner.attended = true;
+            let item = update_refused_release(&fixture, &runner, options);
+            assert_eq!(item.status, super::ItemStatus::Changed, "{item:?}");
+            assert_eq!(fs::read(&public).unwrap(), b"new binary");
+        }
+    }
+
+    #[test]
+    fn update_github_release_replaces_a_command_that_cannot_start_either() {
+        for archive in [true, false] {
+            let (fixture, mut runner, _) =
+                refused_release_fixture("release-no-start-both", archive);
+            runner.refuses = None;
+            runner.cannot_start = vec![
+                (b"new binary".to_vec(), StartFailureKind::Library),
+                (b"#!/bin/sh\n".to_vec(), StartFailureKind::Library),
+            ];
+
+            let item = update_refused_release(&fixture, &runner, Options::default());
+
+            assert_eq!(item.status, super::ItemStatus::Changed, "{item:?}");
+            assert_eq!(
+                fs::read(fixture.roots.bin_dir.join("tool")).unwrap(),
+                b"new binary"
+            );
+        }
+    }
+
+    #[test]
+    fn update_github_release_compares_archives_behind_a_launcher_with_their_own_command() {
+        const LAUNCHER: &[u8] = b"#!/bin/sh\nexec with-libraries\n";
+        for (kind, installed, expected) in [
+            // The launcher sets up the libraries that both releases need.
+            (StartFailureKind::Library, true, super::ItemStatus::Changed),
+            // It cannot make a program for another system run.
+            (StartFailureKind::System, true, super::ItemStatus::Warning),
+            // Without an installed release there is nothing to keep.
+            (StartFailureKind::Library, false, super::ItemStatus::Changed),
+        ] {
+            let (fixture, mut runner, _) = refused_release_fixture("release-no-start-front", true);
+            let public = fixture.roots.bin_dir.join("tool");
+            let payload = fixture.roots.install_dir.join("owner/tool/bin/tool");
+            fs::remove_file(&public).unwrap();
+            write_executable(&public);
+            fs::write(&public, LAUNCHER).unwrap();
+            if !installed {
+                fs::remove_dir_all(fixture.roots.install_dir.join("owner/tool")).unwrap();
+                fs::remove_file(manifest::path(&fixture.roots.state_dir)).unwrap();
+            }
+            runner.refuses = None;
+            runner.cannot_start = vec![
+                (b"new binary".to_vec(), kind),
+                (b"#!/bin/sh\n".to_vec(), StartFailureKind::Library),
+            ];
+
+            let item = update_refused_release(&fixture, &runner, Options::default());
+
+            let case = format!("{kind:?} installed={installed}: {item:?}");
+            assert_eq!(item.status, expected, "{case}");
+            assert_eq!(fs::read(&public).unwrap(), LAUNCHER, "{case}");
+            let content: &[u8] = if expected == super::ItemStatus::Changed {
+                b"new binary"
+            } else {
+                b"#!/bin/sh\n"
+            };
+            assert_eq!(fs::read(&payload).unwrap(), content, "{case}");
+        }
+    }
+
+    #[test]
     fn update_github_release_protects_a_command_without_a_readable_version() {
         let (fixture, runner, _) = refused_release_fixture("release-refused-no-version", true);
         let runner = FakeRunner {
@@ -10119,25 +10224,35 @@ version() { printf 'saw-pkg\n'; }
     }
 
     #[test]
-    fn update_github_release_refusal_fails_a_method_change_and_keeps_its_command() {
-        let (fixture, runner, _) = refused_release_fixture("release-refused-unowned", false);
-        let manifest_path = manifest::path(&fixture.roots.state_dir);
-        fs::remove_file(&manifest_path).unwrap();
+    fn update_github_release_that_does_not_start_fails_a_method_change_and_keeps_its_command() {
+        for (cannot_start, part) in [
+            (false, "refused to start v2.0.0"),
+            (true, "v2.0.0 cannot start on this system: no loader"),
+        ] {
+            let (fixture, mut runner, _) =
+                refused_release_fixture("release-refused-unowned", false);
+            if cannot_start {
+                runner.refuses = None;
+                runner.cannot_start = vec![(b"new binary".to_vec(), StartFailureKind::Library)];
+            }
+            let manifest_path = manifest::path(&fixture.roots.state_dir);
+            fs::remove_file(&manifest_path).unwrap();
 
-        let item = update_refused_release(&fixture, &runner, Options::default());
+            let item = update_refused_release(&fixture, &runner, Options::default());
 
-        assert_eq!(item.status, super::ItemStatus::Failed, "{item:?}");
-        assert!(item.detail.contains("refused to start v2.0.0"));
-        assert_eq!(
-            fs::read(fixture.roots.bin_dir.join("tool")).unwrap(),
-            b"#!/bin/sh\n"
-        );
-        assert!(
-            manifest::read(&manifest_path)
-                .unwrap()
-                .get("owner/tool")
-                .is_none()
-        );
+            assert_eq!(item.status, super::ItemStatus::Failed, "{item:?}");
+            assert!(item.detail.contains(part), "{item:?}");
+            assert_eq!(
+                fs::read(fixture.roots.bin_dir.join("tool")).unwrap(),
+                b"#!/bin/sh\n"
+            );
+            assert!(
+                manifest::read(&manifest_path)
+                    .unwrap()
+                    .get("owner/tool")
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -11107,7 +11222,26 @@ version() { printf 'saw-pkg\n'; }
 
     #[test]
     #[cfg(unix)]
-    fn update_github_release_refusal_keeps_a_standalone_install_that_is_not_adopted_yet() {
+    fn update_github_release_keeps_a_standalone_install_when_the_new_one_does_not_start() {
+        let new = format!("#!/bin/sh\necho dot {STANDALONE_NEW}\n").into_bytes();
+        let refusing = FakeRunner {
+            refuses_all: true,
+            ..standalone_dot_runner()
+        };
+        let broken = FakeRunner {
+            cannot_start: vec![(new, StartFailureKind::Library)],
+            ..standalone_dot_runner()
+        };
+        for (runner, reason) in [
+            (refusing, super::ItemReason::ReleaseRefused),
+            (broken, super::ItemReason::ReleaseCannotStart),
+        ] {
+            assert_standalone_install_is_kept(&runner, reason);
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_standalone_install_is_kept(runner: &FakeRunner, reason: super::ItemReason) {
         // A host bootstrapped by the standalone installer has no manifest row
         // yet, but it does have a working command to lose.
         let mut fixture = Fixture::new("release-standalone-refused");
@@ -11117,18 +11251,10 @@ version() { printf 'saw-pkg\n'; }
         let manifest_path = manifest::path(&fixture.roots.state_dir);
         fixture.client =
             standalone_dot_client(STANDALONE_NEW, standalone_dot_archive(STANDALONE_NEW));
-        let runner = FakeRunner {
-            refuses_all: true,
-            ..standalone_dot_runner()
-        };
 
-        let summary = run_dot_update(&fixture, &manifest_path, &runner);
+        let summary = run_dot_update(&fixture, &manifest_path, runner);
 
-        assert_eq!(
-            summary.items[0].reason,
-            super::ItemReason::ReleaseRefused,
-            "{summary:#?}"
-        );
+        assert_eq!(summary.items[0].reason, reason, "{summary:#?}");
         assert_eq!(
             (fs::read_link(&public).unwrap(), fs::read(&public).unwrap()),
             before
@@ -16035,6 +16161,8 @@ version() { printf 'saw-pkg\n'; }
         commands: std::collections::BTreeSet<String>,
         /// Content of a binary that this host refuses to start.
         refuses: Option<Vec<u8>>,
+        /// Contents of the programs that cannot start here, and why.
+        cannot_start: Vec<(Vec<u8>, StartFailureKind)>,
         refuses_all: bool,
         launch_interrupted: bool,
         attended: bool,
@@ -16297,13 +16425,21 @@ version() { printf 'saw-pkg\n'; }
             if self.launch_interrupted {
                 return Err(io::Error::other("interrupted by signal"));
             }
-            Ok(
-                if self.refuses_all || self.refuses == Some(fs::read(program).unwrap()) {
-                    crate::process::Launch::Refused
-                } else {
-                    crate::process::Launch::Allowed
-                },
-            )
+            let content = fs::read(program).unwrap();
+            let failure = self
+                .cannot_start
+                .iter()
+                .find(|(broken, _)| *broken == content);
+            Ok(if let Some((_, kind)) = failure {
+                crate::process::Launch::Impossible(crate::start_failure::StartFailure {
+                    kind: *kind,
+                    reason: "no loader".to_owned(),
+                })
+            } else if self.refuses_all || self.refuses == Some(content) {
+                crate::process::Launch::Refused
+            } else {
+                crate::process::Launch::Allowed
+            })
         }
 
         fn attended(&self) -> bool {
