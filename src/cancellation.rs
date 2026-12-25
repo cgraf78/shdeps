@@ -148,7 +148,7 @@ static ADOPTED_REAP_COORDINATOR: OnceLock<AdoptedReapCoordinator> = OnceLock::ne
 const PENDING_REAP_BATCH: usize = 64;
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 static PORTABLE_SNAPSHOT_CACHE: OnceLock<SnapshotCache> = OnceLock::new();
-const BOUNDARY_ENV: &str = "SHDEPS_INTERNAL_PROCESS_BOUNDARIES";
+pub(crate) const BOUNDARY_ENV: &str = "SHDEPS_INTERNAL_PROCESS_BOUNDARIES";
 
 #[cfg(unix)]
 pub(crate) const TERMINATE_SIGNAL: i32 = libc::SIGTERM;
@@ -704,14 +704,45 @@ pub(crate) fn spawn_owned(
     spawn_owned_with_foreground(command, isolation, attribute_descendants, true)
 }
 
+/// Spawns like [`spawn_owned`], but reports a file that the kernel cannot
+/// execute as an error. `execvp`, which the standard library uses, hands such a
+/// file to `/bin/sh` on some systems, even a program for another processor.
+///
+/// `command` must not clear its environment, which cannot be observed here.
+pub(crate) fn spawn_owned_without_shell(
+    command: &mut Command,
+    isolation: Isolation,
+) -> std::io::Result<OwnedChild> {
+    spawn_owned_configured(command, isolation, true, true, exec_without_shell)
+}
+
 fn spawn_owned_with_foreground(
     command: &mut Command,
     isolation: Isolation,
     attribute_descendants: bool,
     acquire_foreground: bool,
 ) -> std::io::Result<OwnedChild> {
+    spawn_owned_configured(
+        command,
+        isolation,
+        attribute_descendants,
+        acquire_foreground,
+        |_| Ok(()),
+    )
+}
+
+/// `configure` sees the command after its isolation is set up, so child setup
+/// that it adds runs last.
+fn spawn_owned_configured(
+    command: &mut Command,
+    isolation: Isolation,
+    attribute_descendants: bool,
+    acquire_foreground: bool,
+    configure: impl FnOnce(&mut Command) -> std::io::Result<()>,
+) -> std::io::Result<OwnedChild> {
     check()?;
     let marker = isolate_with_attribution(command, isolation, attribute_descendants);
+    configure(command)?;
     #[cfg(unix)]
     let _spawn = spawn_registration_guard()?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -722,6 +753,104 @@ fn spawn_owned_with_foreground(
         child.acquire_foreground();
     }
     Ok(child)
+}
+
+/// Everything `execve` needs, prepared before the fork because the child must
+/// not allocate.
+#[cfg(unix)]
+struct DirectExec {
+    // Owns what `argv` and `envp` point to.
+    _strings: Vec<std::ffi::CString>,
+    program: *const libc::c_char,
+    argv: Vec<*const libc::c_char>,
+    envp: Vec<*const libc::c_char>,
+}
+
+// SAFETY: the pointers lead to heap buffers that the value itself owns and
+// never changes; only `run` reads them.
+#[cfg(unix)]
+unsafe impl Send for DirectExec {}
+#[cfg(unix)]
+unsafe impl Sync for DirectExec {}
+
+#[cfg(unix)]
+impl DirectExec {
+    fn new(command: &Command) -> std::io::Result<Self> {
+        use std::ffi::{CString, OsString};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let mut environment =
+            std::env::vars_os().collect::<std::collections::BTreeMap<OsString, OsString>>();
+        for (name, value) in command.get_envs() {
+            match value {
+                Some(value) => environment.insert(name.to_owned(), value.to_owned()),
+                None => environment.remove(name),
+            };
+        }
+        let mut strings = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|argument| CString::new(argument.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let arguments = strings.len();
+        for (name, value) in environment {
+            let entry = [name.as_bytes(), value.as_bytes()].join(&b'=');
+            strings.push(CString::new(entry)?);
+        }
+        let pointers = |strings: &[CString]| {
+            strings
+                .iter()
+                .map(|string| string.as_ptr())
+                .chain(std::iter::once(std::ptr::null()))
+                .collect::<Vec<_>>()
+        };
+        Ok(Self {
+            program: strings[0].as_ptr(),
+            argv: pointers(&strings[..arguments]),
+            envp: pointers(&strings[arguments..]),
+            _strings: strings,
+        })
+    }
+
+    /// Replaces the calling process; returns only on failure.
+    fn run(&self) -> std::io::Error {
+        // SAFETY: both arrays end with a null pointer and all strings live as
+        // long as `self`. `execve` is async-signal-safe.
+        unsafe { libc::execve(self.program, self.argv.as_ptr(), self.envp.as_ptr()) };
+        std::io::Error::last_os_error()
+    }
+}
+
+#[cfg(unix)]
+fn exec_without_shell(command: &mut Command) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+
+    let exec = DirectExec::new(command)?;
+    // SAFETY: the callback only calls `execve`. The standard library reports
+    // its error to the parent like one from its own exec.
+    unsafe { command.pre_exec(move || Err(exec.run())) };
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn exec_without_shell(_command: &mut Command) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Makes reads and writes on a pipe return instead of waiting.
+#[cfg(unix)]
+pub(crate) fn set_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
+    // SAFETY: fcntl only reads or updates the flags on this live pipe
+    // descriptor. Keeping the original flags preserves any platform behavior
+    // other than adding nonblocking access.
+    unsafe {
+        let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
+        if flags == -1
+            || libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == -1
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 enum PendingStdin {
@@ -743,20 +872,8 @@ impl PendingStdin {
     ) -> std::io::Result<Self> {
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd as _;
-
             let _ = activity;
-            // SAFETY: fcntl only reads or updates the flags on this live pipe
-            // descriptor. Keeping the original flags preserves any platform
-            // behavior other than adding nonblocking writes.
-            unsafe {
-                let flags = libc::fcntl(stdin.as_raw_fd(), libc::F_GETFL);
-                if flags == -1
-                    || libc::fcntl(stdin.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == -1
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
+            set_nonblocking(&stdin)?;
             Ok(Self::Nonblocking {
                 stdin,
                 bytes,

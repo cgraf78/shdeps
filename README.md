@@ -73,7 +73,9 @@ updates. That automatic check is TTL-gated by `SHDEPS_SELF_UPDATE_TTL`; use
 `--force` or `SHDEPS_FORCE=1` with `shdeps update` to bypass the self-update
 TTL. If the system refuses to start a new shdeps release, the installed one
 stays in place and the command names the SHA-256 to approve. Approve it, then
-run `shdeps self-update`; see [`github` installs](#github--automatic-github-install).
+run `shdeps self-update`. A new shdeps release that cannot start on the system
+at all does not replace the installed one either; see
+[`github` installs](#github--automatic-github-install).
 
 ### Uninstalling
 
@@ -274,10 +276,29 @@ SHA-256 to approve. Approve it, then update again. If the installed command
 came from another method, the change to a release fails instead and the old
 command stays. Runs without a terminal try
 a refused release again after six hours, because each attempt downloads it and
-may open an approval dialog. Any other result, such as an error or a crash,
-does not stop the installation. A first installation is not checked, and
-`--reinstall` skips the check. Only the requested command is started, not other
-programs in the same archive.
+may open an approval dialog.
+
+The same check protects the installed command from a release that cannot start
+on this system at all: one built for another architecture, one that the system
+does not allow to execute, or one that needs a loader, a library, or a newer C
+library that is missing here. The installed version stays, the warning says what
+failed, and the other dependencies are updated as usual:
+
+```text
+keeping 1.4.0; v1.5.0 cannot start on this system: /lib64/libc.so.6: version `GLIBC_2.39' not found
+```
+
+As after a refusal, a change from another method fails instead, and runs without
+a terminal try such a release again after six hours. If the installed program
+fails to start in the same way, it is replaced as before; a launcher in front of
+an archive may set up what both need. If the program starts only after its
+`post()` hook has changed it, for example its loader, delete the installed
+command before an update, or behind a launcher its directory in
+`$SHDEPS_INSTALL_DIR`: a first installation is not checked.
+
+Any other result, such as an error, a crash, or an unknown `--version`, does not
+stop the installation. `--reinstall` skips the check for all dependencies. Only
+the requested command is started, not other programs in the same archive.
 
 ### `github:repo` — GitHub Repos
 

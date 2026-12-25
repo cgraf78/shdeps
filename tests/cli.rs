@@ -2658,6 +2658,193 @@ fn update_keeps_a_working_release_when_the_system_kills_the_new_one() {
 }
 
 #[test]
+fn update_keeps_a_working_release_when_the_new_one_cannot_start() {
+    let fixture = Fixture::new("update-unstartable-release");
+    fixture.write(
+        "conf/deps.conf",
+        "owner/tool github:release tool\nowner/other github:release other\n",
+    );
+    let working = "#!/bin/sh\nprintf 'tool 1.0.0\\n'\n";
+    let path = format!("{}:/usr/bin:/bin", fixture.dir.join("fakebin").display());
+    let update = |reinstall: bool, tag: &str, body: &str| {
+        let assets = ["tool", "other"].map(|name| host_linux_asset(name, tag));
+        let assets = assets.each_ref().map(String::as_str);
+        fixture.write_fake_curl(&release_json(tag, &assets), body);
+        // Both repositories publish the same release.
+        let curl = fs::read_to_string(fixture.dir.join("fakebin/curl")).unwrap();
+        fixture.write_executable(
+            "fakebin/curl",
+            &curl.replace("/repos/owner/tool/releases", "/repos/owner/'*'/releases"),
+        );
+        let mut command = fixture.command(["update"]);
+        run(command
+            .env("SHDEPS_FORCE", "1")
+            .env("SHDEPS_REINSTALL", if reinstall { "1" } else { "0" })
+            .env("PATH", &path))
+    };
+    assert_success(&update(false, "v1.0.0", working));
+    let installed = |name: &str| fs::read_to_string(fixture.dir.join("bin").join(name)).unwrap();
+    // Without a command to protect, the second one is a first installation.
+    fs::remove_file(fixture.dir.join("bin/other")).unwrap();
+    let broken = "#!/nonexistent/interpreter\n";
+
+    // The second run is unattended too and only repeats the warning.
+    for _ in 0..2 {
+        let output = update(false, "v2.0.0", broken);
+
+        assert_success(&output);
+        let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+        assert!(
+            shown.contains(
+                "keeping 1.0.0; v2.0.0 cannot start on this system: \
+                 it needs /nonexistent/interpreter, which is missing here"
+            ),
+            "{shown}"
+        );
+        assert_eq!(installed("tool"), working);
+        assert_eq!(installed("other"), broken, "other tools are updated");
+    }
+
+    // A program that starts and then fails is installed as ever.
+    let failing = "#!/bin/sh\necho 'unknown option' >&2\nexit 2\n";
+    assert_success(&update(false, "v3.0.0", failing));
+    assert_eq!(installed("tool"), failing);
+
+    // So is anything that the user asks for by a reinstallation.
+    fixture.write_executable("bin/tool", working);
+    assert_success(&update(true, "v4.0.0", broken));
+    assert_eq!(installed("tool"), broken);
+}
+
+/// Publishes an archive of `owner/tool` for the fake `curl`.
+fn publish_archive(fixture: &Fixture, tag: &str, body: &str) {
+    let asset = format!("{}.tar.gz", host_linux_asset("tool", tag));
+    fixture.write_fake_curl(&release_json(tag, &[asset.as_str()]), "");
+    fixture.write_executable("archive/tool/bin/tool", body);
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(fixture.dir.join("fake/asset"))
+        .arg("-C")
+        .arg(fixture.dir.join("archive"))
+        .arg("tool")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn update_with_fake_curl(fixture: &Fixture, force: bool) -> (bool, String) {
+    let force = if force { "1" } else { "0" };
+    run_with_fake_curl(
+        fixture.command(["update"]).env("SHDEPS_FORCE", force),
+        fixture,
+    )
+}
+
+fn run_with_fake_curl(command: &mut Command, fixture: &Fixture) -> (bool, String) {
+    let path = format!("{}:/usr/bin:/bin", fixture.dir.join("fakebin").display());
+    let output = run(command.env("PATH", path));
+    let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    (output.status.success(), shown)
+}
+
+const NO_INTERPRETER: &str = "#!/nonexistent/interpreter\n";
+
+#[test]
+fn hook_with_a_launcher_compares_its_own_release_with_the_new_one() {
+    let fixture = Fixture::new("hook-release-launcher");
+    fixture.write("conf/deps.conf", "owner/tool custom tool\n");
+    fixture.write(
+        "conf/hooks.d/owner/tool.sh",
+        "exists() { return 1; }\ninstall() { shdeps_github_release_install owner/tool tool; }\n",
+    );
+    // Hooks call the program by its name.
+    fs::create_dir_all(fixture.dir.join("fakebin")).unwrap();
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_shdeps"),
+        fixture.dir.join("fakebin/shdeps"),
+    )
+    .unwrap();
+    // The launcher knows how to run what cannot run by itself.
+    let launcher = "#!/bin/sh\necho 'tool from launcher'\n";
+    fixture.write_executable("bin/tool", launcher);
+    let payload = || fs::read_to_string(fixture.dir.join("share/owner/tool/bin/tool")).unwrap();
+
+    for tag in ["v1.0.0", "v2.0.0", "v3.0.0"] {
+        let body = format!("{NO_INTERPRETER}# {tag}\n");
+        publish_archive(&fixture, tag, &body);
+
+        let (success, shown) = update_with_fake_curl(&fixture, true);
+
+        assert!(success, "{tag}: {shown}");
+        assert_eq!(payload(), body);
+        assert_eq!(
+            fs::read_to_string(fixture.dir.join("bin/tool")).unwrap(),
+            launcher
+        );
+    }
+
+    // A release that does start is worth keeping, and the hook says why.
+    let working = "#!/bin/sh\necho tool 4.0.0\n";
+    publish_archive(&fixture, "v4.0.0", working);
+    assert!(update_with_fake_curl(&fixture, true).0);
+    publish_archive(&fixture, "v5.0.0", NO_INTERPRETER);
+    let (success, shown) = update_with_fake_curl(&fixture, true);
+    assert!(!success, "{shown}");
+    assert!(
+        shown.contains("v5.0.0 cannot start on this system: it needs interpreter"),
+        "{shown}"
+    );
+    assert_eq!(payload(), working);
+
+    // The user's request to reinstall reaches the hook.
+    let (success, shown) =
+        run_with_fake_curl(&mut fixture.command(["--reinstall", "update"]), &fixture);
+    assert!(success, "{shown}");
+    assert_eq!(payload(), NO_INTERPRETER);
+}
+
+#[test]
+fn update_retries_a_method_change_that_waits_for_a_release_that_starts() {
+    let fixture = Fixture::new("waiting-method-change");
+    fixture.write("conf/deps.conf", "owner/tool github tool\n");
+    let working = "#!/bin/sh\necho tool 1.0.0\n";
+    fixture.write_executable("git/tool/bin/tool", working);
+    fixture.initialize_dev_checkout("tool", "https://github.com/owner/tool");
+    fixture.write_fake_curl(&release_json("v1.0.0", &["tool-v1.0.0-darwin-aarch64"]), "");
+    let (success, shown) = update_with_fake_curl(&fixture, true);
+    assert!(success, "{shown}");
+    let command = fixture.dir.join("bin/tool");
+    assert_eq!(fs::read_to_string(&command).unwrap(), working);
+
+    publish_archive(&fixture, "v2.0.0", NO_INTERPRETER);
+    // Plain updates after a forced one have to give the same answer.
+    for force in [true, false, false] {
+        let (success, shown) = update_with_fake_curl(&fixture, force);
+        assert!(!success, "force={force}: {shown}");
+        assert!(
+            shown.contains("v2.0.0 cannot start on this system"),
+            "force={force}: {shown}"
+        );
+        assert_eq!(fs::read_to_string(&command).unwrap(), working);
+    }
+
+    // Later the installed method decides again until the next full check. The
+    // waiting change must not have left anything behind that contradicts it.
+    let (success, shown) = run_with_fake_curl(
+        fixture.command(["update"]).env("SHDEPS_REMOTE_TTL", "0"),
+        &fixture,
+    );
+    assert!(!shown.contains("ambiguous"), "{success}: {shown}");
+    assert_eq!(fs::read_to_string(&command).unwrap(), working);
+
+    let good = "#!/bin/sh\necho tool 3.0.0\n";
+    publish_archive(&fixture, "v3.0.0", good);
+    let (success, shown) = update_with_fake_curl(&fixture, true);
+    assert!(success, "{shown}");
+    assert_eq!(fs::read_to_string(&command).unwrap(), good);
+}
+
+#[test]
 #[cfg(unix)]
 fn update_retires_extras_left_dangling_by_a_vanished_release_root() {
     use std::os::unix::fs::symlink;

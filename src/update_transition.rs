@@ -2589,10 +2589,23 @@ fn install_with_prepared_and_commit(
         crate::cancellation::check()?;
         return Ok(item);
     };
+    let retry = durable.is_retry();
     durable.mark_installing(roots)?;
     let mut item = install(durable.manifest_path())?;
     crate::cancellation::check()?;
     if item.failed {
+        // The release installer reports these two before it changes anything.
+        // An open record would only make a later run fail in which `github`
+        // resolves to the old method again. What an earlier, interrupted
+        // attempt changed is not known here, so its record stays.
+        let untouched = matches!(
+            item.reason,
+            crate::update::ItemReason::ReleaseRefused
+                | crate::update::ItemReason::ReleaseCannotStart
+        );
+        if untouched && !retry {
+            durable.finish(roots)?;
+        }
         return Ok(item);
     }
     durable.mark_installed(entry, roots)?;

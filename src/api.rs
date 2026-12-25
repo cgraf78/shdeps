@@ -487,6 +487,9 @@ where
                 &name,
                 cmd,
             ),
+            check_launch: !options.reinstall
+                && std::env::var_os(crate::launch_probe::HOOK_REINSTALL_ENV)
+                    .is_none_or(|value| value != "1"),
             mutation: Some(&mut mutation),
         };
         update_release::install_request(&request, &mut request_context)?
@@ -525,6 +528,10 @@ where
             "warning: {name} github release install failed: {}",
             outcome.detail
         )?;
+        // Lets the update that runs the hook name the reason too.
+        if std::env::var_os("SHDEPS_HOOK_PHASE").is_some() {
+            writeln!(stderr, "{}", crate::hooks::warning_line(&outcome.detail))?;
+        }
         return Ok(1);
     }
     if outcome.warning.is_some() {

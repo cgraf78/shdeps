@@ -16,6 +16,7 @@ use crate::cancellation;
 use crate::github::{self, Release};
 use crate::http::Client;
 use crate::install_metadata::{self, Metadata, Method, Read};
+pub use crate::launch_probe::Obstacle;
 use crate::process::Runner;
 use crate::release_artifact::{self, Pair};
 use crate::release_stage;
@@ -129,13 +130,13 @@ pub enum ReleaseArchiveOutcome {
         /// Best selectable tag that was considered.
         candidate: String,
     },
-    /// The running version was kept because this system refused to start the
-    /// newer one.
-    Refused {
-        /// Release tag that was refused.
+    /// The running version was kept because the newer one does not start on
+    /// this system.
+    Kept {
+        /// Release tag that does not start.
         tag: String,
-        /// SHA-256 of the refused `shdeps` executable, for its approval.
-        sha256: String,
+        /// Why it does not.
+        obstacle: Obstacle,
     },
     /// No stable release was available.
     NoSelectableRelease,
@@ -167,7 +168,7 @@ impl ReleaseArchiveSummary {
             ReleaseArchiveOutcome::Updated { .. }
             | ReleaseArchiveOutcome::Repaired { .. }
             | ReleaseArchiveOutcome::NoUpdate { .. } => 0,
-            ReleaseArchiveOutcome::Refused { .. }
+            ReleaseArchiveOutcome::Kept { .. }
             | ReleaseArchiveOutcome::NoSelectableRelease
             | ReleaseArchiveOutcome::UnsupportedPlatform
             | ReleaseArchiveOutcome::NoSupportedArtifact { .. } => 1,
@@ -495,11 +496,11 @@ fn link_checkout_binary(dir: &Path, target: &str) -> Result<()> {
 
 /// Runs the release-archive portion of `shdeps self-update`.
 ///
-/// `refusals` names the record that keeps unattended runs from downloading and
-/// starting a release again soon after this system refused it.
+/// `obstacles` names the record that keeps unattended runs from downloading and
+/// starting a release again soon after it did not start on this system.
 pub fn release_archive(
     dir: &Path,
-    refusals: Option<(&Path, u64)>,
+    obstacles: Option<(&Path, u64)>,
     metadata: &Metadata,
     env: &impl Env,
     runner: &impl Runner,
@@ -593,17 +594,17 @@ pub fn release_archive(
         }
     };
 
-    // Without an executable to keep, a refused one is no loss.
+    // Without an executable to keep, one that does not start is no loss.
     let replaces_working = crate::process::executable_path(&dir.join("shdeps"));
     if replaces_working {
-        if let Some(sha256) = refusals.and_then(|(record, now)| {
-            crate::launch_probe::recent_refusal(record, &release.tag, now, runner)
+        if let Some(obstacle) = obstacles.and_then(|(record, now)| {
+            crate::launch_probe::recent(record, &release.tag, now, runner)
         }) {
             return Ok(ReleaseArchiveSummary {
                 dir: dir.to_path_buf(),
-                outcome: ReleaseArchiveOutcome::Refused {
+                outcome: ReleaseArchiveOutcome::Kept {
                     tag: release.tag,
-                    sha256,
+                    obstacle,
                 },
             });
         }
@@ -615,26 +616,31 @@ pub fn release_archive(
         .unwrap_or_else(std::env::temp_dir);
     let staged = release_stage::stage(&pair, &release.tag, &stage_parent, token.as_deref(), client)
         .map_err(ReleaseArchiveFailure::Stage)?;
-    let refused = if replaces_working {
+    let met = if replaces_working {
         // Every release answers this call without reading configuration.
-        crate::launch_probe::refused(runner, &staged.dir.join("shdeps"), &["__api", "version"])
+        crate::launch_probe::obstacle(
+            runner,
+            &staged.dir.join("shdeps"),
+            Some(&dir.join("shdeps")),
+            &["__api", "version"],
+        )
     } else {
         Ok(None)
     };
-    if let Ok(Some(sha256)) = refused {
+    if let Ok(Some(obstacle)) = met {
         let _ = fs::remove_dir_all(&staged.dir);
-        if let Some((record, now)) = refusals {
-            crate::launch_probe::remember(record, &release.tag, &sha256, now);
+        if let Some((record, now)) = obstacles {
+            crate::launch_probe::remember(record, &release.tag, &obstacle, now);
         }
         return Ok(ReleaseArchiveSummary {
             dir: dir.to_path_buf(),
-            outcome: ReleaseArchiveOutcome::Refused {
+            outcome: ReleaseArchiveOutcome::Kept {
                 tag: release.tag,
-                sha256,
+                obstacle,
             },
         });
     }
-    let interrupted = refused
+    let interrupted = met
         .map(|_| ())
         .and_then(|()| cancellation::check().map_err(crate::Error::from));
     if let Err(interrupted) = interrupted {
@@ -794,14 +800,17 @@ mod tests {
     use crate::github::{Asset, Release};
     use crate::http::Client;
     use crate::install_metadata::{Metadata, Method, write};
+    use crate::launch_probe::Obstacle;
     use crate::process::{Launch, Output, Runner};
     use crate::release_artifact::Pair;
     use crate::runtime::Env;
+    use crate::start_failure::{Kind, StartFailure};
 
     #[derive(Debug, Default)]
     struct FakeRunner {
         outputs: BTreeMap<(String, Vec<String>), Output>,
-        refuses_launches: bool,
+        /// How the staged binary launches; everything else is allowed.
+        new_launch: Option<Launch>,
         launches: std::sync::Mutex<Vec<(PathBuf, Vec<String>)>>,
     }
 
@@ -854,11 +863,12 @@ mod tests {
                 program.to_path_buf(),
                 args.iter().map(|arg| (*arg).to_owned()).collect(),
             ));
-            Ok(if self.refuses_launches {
-                Launch::Refused
-            } else {
-                Launch::Allowed
-            })
+            let new = fs::read(program).unwrap() == b"new binary";
+            Ok(self
+                .new_launch
+                .clone()
+                .filter(|_| new)
+                .unwrap_or(Launch::Allowed))
         }
     }
 
@@ -1370,7 +1380,32 @@ mod tests {
     }
 
     #[test]
-    fn release_archive_self_update_keeps_the_live_install_when_the_new_binary_is_refused() {
+    fn release_archive_self_update_keeps_the_live_install_when_the_new_binary_does_not_start() {
+        let refused = Obstacle::Refused {
+            sha256: checksum::sha256_hex(b"new binary"),
+        };
+        let reason = "no loader".to_owned();
+        for (launch, obstacle, launches) in [
+            (Launch::Refused, refused, 1),
+            // The installed program is started too, to see that it can.
+            (
+                Launch::Impossible(StartFailure {
+                    kind: Kind::Library,
+                    reason: reason.clone(),
+                }),
+                Obstacle::CannotStart { reason },
+                2,
+            ),
+        ] {
+            assert_self_update_keeps_the_live_install(launch, &obstacle, launches);
+        }
+    }
+
+    fn assert_self_update_keeps_the_live_install(
+        launch: Launch,
+        obstacle: &Obstacle,
+        launch_count: usize,
+    ) {
         let root = temp_dir("release-update-refused");
         let dir = root.join("shdeps");
         fs::create_dir_all(&dir).unwrap();
@@ -1396,7 +1431,7 @@ mod tests {
             .with(&archive_url, archive)
             .with(&format!("{archive_url}.sha256"), checksum.into_bytes());
         let refusing = FakeRunner {
-            refuses_launches: true,
+            new_launch: Some(launch),
             ..FakeRunner::default()
         };
 
@@ -1414,16 +1449,16 @@ mod tests {
 
             assert_eq!(
                 summary.outcome,
-                ReleaseArchiveOutcome::Refused {
+                ReleaseArchiveOutcome::Kept {
                     tag: "v2026.05.24".to_owned(),
-                    sha256: checksum::sha256_hex(b"new binary"),
+                    obstacle: obstacle.clone(),
                 }
             );
             assert_eq!(summary.exit_code(), 1);
             assert_eq!(fs::read(&live).unwrap(), b"old binary");
         }
         let launches = refusing.launches.lock().unwrap();
-        assert_eq!(launches.len(), 1, "{launches:?}");
+        assert_eq!(launches.len(), launch_count, "{launches:?}");
         assert_eq!(launches[0].1, ["__api", "version"]);
         assert_eq!(
             client

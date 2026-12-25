@@ -33,7 +33,7 @@ use crate::method;
 use crate::process::{self, Process};
 use crate::prune::{self, Options as PruneOptions};
 use crate::runtime::{self, Overrides, ProcessEnv};
-use crate::self_update::{self, Outcome, ReleaseArchiveOutcome, Target};
+use crate::self_update::{self, Obstacle, Outcome, ReleaseArchiveOutcome, Target};
 use crate::stamp;
 use crate::status::{self, Context as StatusContext, DependencyStatus, SkipReason, State};
 use crate::update::{self, Context as UpdateContext, Options as UpdateOptions};
@@ -3221,8 +3221,8 @@ where
                 writeln!(stdout, "shdeps: no update available ({current})")?;
             }
         }
-        ReleaseArchiveOutcome::Refused { tag, sha256 } => {
-            writeln!(stderr, "shdeps: {}", self_update_refused(tag, sha256))?;
+        ReleaseArchiveOutcome::Kept { tag, obstacle } => {
+            writeln!(stderr, "shdeps: {}", self_update_kept(tag, obstacle))?;
         }
         ReleaseArchiveOutcome::NoSelectableRelease => {
             writeln!(stderr, "shdeps: no stable release available")?;
@@ -3246,13 +3246,13 @@ where
     Ok(())
 }
 
-fn self_update_refused(tag: &str, sha256: &str) -> String {
+fn self_update_kept(tag: &str, obstacle: &Obstacle) -> String {
     // `update` checks shdeps itself only once per TTL, so name the command
     // that always tries.
     crate::launch_probe::detail(
         "the installed shdeps",
         &format!("shdeps {tag}"),
-        sha256,
+        obstacle,
         "run `shdeps self-update`",
     )
 }
@@ -3306,14 +3306,14 @@ fn write_update_release_self_update_result<E>(
 where
     E: Write,
 {
-    // Only the user can resolve a refusal, so it is not verbose-only.
-    if !verbose && !matches!(summary.outcome, ReleaseArchiveOutcome::Refused { .. }) {
+    // Only the user can resolve this one, so it is not verbose-only.
+    if !verbose && !matches!(summary.outcome, ReleaseArchiveOutcome::Kept { .. }) {
         return Ok(());
     }
 
     match &summary.outcome {
-        ReleaseArchiveOutcome::Refused { tag, sha256 } => {
-            writeln!(stderr, "warning: {}", self_update_refused(tag, sha256))?;
+        ReleaseArchiveOutcome::Kept { tag, obstacle } => {
+            writeln!(stderr, "warning: {}", self_update_kept(tag, obstacle))?;
         }
         ReleaseArchiveOutcome::Updated { tag } => {
             writeln!(stderr, "shdeps: update self-check installed {tag}")?;
@@ -3621,21 +3621,32 @@ mod tests {
     }
 
     #[test]
-    fn quiet_update_still_reports_a_refused_self_update() {
-        let summary = super::self_update::ReleaseArchiveSummary {
-            dir: std::path::PathBuf::from("/install/shdeps"),
-            outcome: super::ReleaseArchiveOutcome::Refused {
-                tag: "20260524-120000-deadbeef".to_owned(),
-                sha256: "abc123".to_owned(),
-            },
+    fn quiet_update_still_reports_a_self_update_that_does_not_start() {
+        let refused = super::Obstacle::Refused {
+            sha256: "abc123".to_owned(),
         };
-        let mut stderr = Vec::new();
+        let cannot_start = super::Obstacle::CannotStart {
+            reason: "no loader".to_owned(),
+        };
+        for (obstacle, parts) in [
+            (refused, ["abc123", "`shdeps self-update`"]),
+            (cannot_start, ["keeping the installed shdeps", "no loader"]),
+        ] {
+            let summary = super::self_update::ReleaseArchiveSummary {
+                dir: std::path::PathBuf::from("/install/shdeps"),
+                outcome: super::ReleaseArchiveOutcome::Kept {
+                    tag: "20260524-120000-deadbeef".to_owned(),
+                    obstacle,
+                },
+            };
+            let mut stderr = Vec::new();
 
-        super::write_update_release_self_update_result(&summary, false, &mut stderr).unwrap();
+            super::write_update_release_self_update_result(&summary, false, &mut stderr).unwrap();
 
-        let shown = String::from_utf8(stderr).unwrap();
-        for part in ["20260524-120000-deadbeef", "abc123", "`shdeps self-update`"] {
-            assert!(shown.contains(part), "{part}: {shown}");
+            let shown = String::from_utf8(stderr).unwrap();
+            for part in parts.into_iter().chain(["20260524-120000-deadbeef"]) {
+                assert!(shown.contains(part), "{part}: {shown}");
+            }
         }
     }
 

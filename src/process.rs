@@ -18,6 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::cancellation::{self, Isolation};
+use crate::start_failure::{self, StartFailure};
 use crate::tool_version;
 
 pub(crate) const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -67,12 +68,15 @@ impl Output {
 pub(crate) const HOOK_ATTENDED_ENV: &str = "SHDEPS_HOOK_ATTENDED";
 
 /// Whether the host let a program start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Launch {
     /// It started. How it ended does not matter.
     Allowed,
     /// The host killed it (`SIGKILL`) or did not permit the launch (`EPERM`).
     Refused,
+    /// It cannot start here at all: the kernel does not execute the file, or
+    /// its loader gave up before the program ran.
+    Impossible(StartFailure),
 }
 
 /// Subprocess abstraction for deterministic tests.
@@ -97,8 +101,8 @@ pub trait Runner {
     /// Runs `program` with `args`, optionally enforcing `timeout`.
     fn run(&self, program: &str, args: &[&str], timeout: Option<Duration>) -> io::Result<Output>;
 
-    /// Starts `program` once, discarding its output, to learn whether the host
-    /// allows it. Fakes allow everything unless a test models a refusal.
+    /// Starts `program` once, discarding its output, to learn whether it can
+    /// start here. Fakes allow everything unless a test models a failure.
     fn launch(&self, _program: &Path, _args: &[&str], _timeout: Duration) -> io::Result<Launch> {
         Ok(Launch::Allowed)
     }
@@ -479,32 +483,49 @@ fn run(program: &str, args: &[&str], timeout: Option<Duration>) -> io::Result<Ou
 }
 
 fn launch(program: &Path, args: &[&str], timeout: Duration) -> io::Result<Launch> {
-    match launch_status(program, args, timeout) {
-        Ok(Some(status)) if killed(status) => Ok(Launch::Refused),
+    let deadline = Instant::now() + timeout;
+    let child = match spawn_launch(program, args, deadline) {
+        Ok(child) => child,
         Err(error) => {
-            // A signal that arrived first is not an answer. Any other error,
-            // such as a missing interpreter or a supervision problem on a busy
-            // host, is not a refusal: the caller installs as it always did.
+            // A signal that arrived first is not an answer. An error that does
+            // not prove anything about the program, such as a lack of
+            // processes, is no reason to hold it back: the caller installs as
+            // it always did.
             cancellation::check()?;
-            Ok(if refused_launch(&error) {
+            return Ok(if refused_launch(&error) {
                 Launch::Refused
             } else {
-                Launch::Allowed
-            })
+                start_failure::from_exec_error(program, &error)
+                    .map_or(Launch::Allowed, Launch::Impossible)
+            });
         }
-        Ok(_) => Ok(Launch::Allowed),
-    }
+    };
+    Ok(match watch_launch(child, deadline) {
+        Ok(Some(end)) if killed(end.status) => Launch::Refused,
+        Ok(Some(end)) => start_failure::from_exit(program, end.status, &end.stdout, &end.stderr)
+            .map_or(Launch::Allowed, Launch::Impossible),
+        Ok(None) => Launch::Allowed,
+        Err(_) => {
+            // The program did start; only its supervision failed.
+            cancellation::check()?;
+            Launch::Allowed
+        }
+    })
 }
 
-/// Runs a program without output and returns how it ended, or `None` when it
-/// was still running at `timeout` and had to be stopped.
-fn launch_status(
+/// How a launched program ended, with the start of what it wrote.
+struct LaunchEnd {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn spawn_launch(
     program: &Path,
     args: &[&str],
-    timeout: Duration,
-) -> io::Result<Option<std::process::ExitStatus>> {
-    let deadline = Instant::now() + timeout;
-    let mut child = loop {
+    deadline: Instant,
+) -> io::Result<cancellation::OwnedChild> {
+    loop {
         cancellation::check()?;
         // Each spawn adds its own child setup to the command, so a retry needs
         // a new one.
@@ -512,9 +533,9 @@ fn launch_status(
         command
             .args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        match cancellation::spawn_owned(&mut command, Isolation::DetachedSession, true) {
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        match cancellation::spawn_owned_without_shell(&mut command, Isolation::DetachedSession) {
             // A child that another worker is just forking can hold the staged
             // file's write descriptor until it execs.
             Err(error)
@@ -523,12 +544,32 @@ fn launch_status(
             {
                 thread::sleep(WAIT_POLL);
             }
-            result => break result?,
+            result => return result,
         }
-    };
+    }
+}
+
+/// Waits for a launched program, or returns `None` when it was still running at
+/// `deadline` and had to be stopped.
+fn watch_launch(
+    mut child: cancellation::OwnedChild,
+    deadline: Instant,
+) -> io::Result<Option<LaunchEnd>> {
+    let mut stdout = OutputStart::new(child.take_stdout())?;
+    let mut stderr = OutputStart::new(child.take_stderr())?;
     loop {
+        // Keep reading what is not needed too, so that a talkative program
+        // does not block on a full pipe and look like one that hangs.
+        stdout.read_available();
+        stderr.read_available();
         if let Some(status) = child.wait_if_exited_and_tree_drained()? {
-            return Ok(Some(status));
+            stdout.read_available();
+            stderr.read_available();
+            return Ok(Some(LaunchEnd {
+                status,
+                stdout: stdout.bytes,
+                stderr: stderr.bytes,
+            }));
         }
         if cancellation::received_signal().is_some() || Instant::now() >= deadline {
             child.stop(cancellation::TERMINATE_SIGNAL)?;
@@ -536,6 +577,54 @@ fn launch_status(
             return Ok(None);
         }
         thread::sleep(WAIT_POLL);
+    }
+}
+
+/// Collects the first bytes of a child's output stream from a supervision loop,
+/// without a reader thread that a leftover writer could block.
+struct OutputStart<P> {
+    pipe: Option<P>,
+    bytes: Vec<u8>,
+}
+
+#[cfg(unix)]
+trait OutputPipe: Read + std::os::fd::AsRawFd {}
+#[cfg(unix)]
+impl<P: Read + std::os::fd::AsRawFd> OutputPipe for P {}
+#[cfg(not(unix))]
+trait OutputPipe: Read {}
+#[cfg(not(unix))]
+impl<P: Read> OutputPipe for P {}
+
+impl<P: OutputPipe> OutputStart<P> {
+    fn new(pipe: Option<P>) -> io::Result<Self> {
+        #[cfg(unix)]
+        if let Some(pipe) = &pipe {
+            cancellation::set_nonblocking(pipe)?;
+        }
+        Ok(Self {
+            // Without nonblocking reads, closing the pipe is the only choice
+            // that cannot hang.
+            pipe: pipe.filter(|_| cfg!(unix)),
+            bytes: Vec::new(),
+        })
+    }
+
+    fn read_available(&mut self) {
+        let mut buffer = [0_u8; 8192];
+        // Bounded, so that endless output cannot outrun the caller's deadline.
+        for _ in 0..64 {
+            let Some(pipe) = &mut self.pipe else { return };
+            match pipe.read(&mut buffer) {
+                Ok(count) if count > 0 => {
+                    let missing = start_failure::OUTPUT_LIMIT - self.bytes.len();
+                    self.bytes.extend_from_slice(&buffer[..count.min(missing)]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                Ok(_) | Err(_) => self.pipe = None,
+            }
+        }
     }
 }
 
@@ -1635,6 +1724,217 @@ printf %s "$pid"; exit 1"#;
         let error = std::io::Error::from_raw_os_error;
         assert!(super::refused_launch(&error(libc::EPERM)));
         assert!(!super::refused_launch(&error(libc::EACCES)));
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    /// Returns why `program` cannot start, or `None` when it did.
+    fn launch_failure(program: &Path) -> Option<String> {
+        match super::launch(program, &["--version"], LONG).unwrap() {
+            super::Launch::Allowed => None,
+            super::Launch::Impossible(failure) => Some(failure.reason),
+            super::Launch::Refused => panic!("{} was refused", program.display()),
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn launch_reports_a_file_that_the_kernel_cannot_execute() {
+        let dir = crate::test_support::temp_dir("launch-impossible");
+        let foreign = [b"\x7fELF".as_slice(), &[0; 256]].concat();
+        for (name, content, mode, expected) in [
+            (
+                "no-interpreter",
+                b"#!/nonexistent/python3 -I\n".as_slice(),
+                0o755,
+                Some("it needs /nonexistent/python3, which is missing here"),
+            ),
+            // A shell must not get to read a program for another system.
+            (
+                "foreign",
+                &foreign,
+                0o755,
+                Some("wrong architecture or file format"),
+            ),
+            (
+                "not-executable",
+                b"#!/bin/sh\n",
+                0o644,
+                Some("executing it is not allowed"),
+            ),
+            // Shells run a script without a first line for the kernel.
+            ("plain-script", b"exit 0\n", 0o755, None),
+            ("empty", b"", 0o755, None),
+            // The interpreter starts, and reports what it is missing.
+            (
+                "env-script",
+                b"#!/usr/bin/env nonexistent-python3\n",
+                0o755,
+                None,
+            ),
+            (
+                "own-message",
+                b"#!/bin/sh\necho \"$0: error while loading shared libraries: x\" >&2; exit 127\n",
+                0o755,
+                None,
+            ),
+        ] {
+            let program = dir.join(name);
+            std::fs::write(&program, content).unwrap();
+            std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(mode))
+                .unwrap();
+            let failure = launch_failure(&program);
+            match expected {
+                Some(part) => assert!(
+                    failure.as_ref().is_some_and(|reason| reason.contains(part)),
+                    "{name}: {failure:?}"
+                ),
+                None => assert_eq!(failure, None, "{name}"),
+            }
+        }
+    }
+
+    /// Runs the C compiler that also links these tests.
+    #[cfg(unix)]
+    fn compile(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("cc")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("the linker of the Rust toolchain is `cc`");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn launch_reports_a_missing_library_but_not_that_of_another_program() {
+        let dir = crate::test_support::temp_dir("launch-library");
+        std::fs::write(dir.join("lib.c"), "int answer(void) { return 0; }\n").unwrap();
+        std::fs::write(
+            dir.join("tool.c"),
+            "int answer(void);\nint main(void) { return answer(); }\n",
+        )
+        .unwrap();
+        let library = dir.join("libshdepstest.so");
+        let name = library.to_str().unwrap();
+        // An absolute name makes the program find it exactly here.
+        let naming = if cfg!(target_os = "macos") {
+            format!("-Wl,-install_name,{name}")
+        } else {
+            format!("-Wl,-soname,{name}")
+        };
+        compile(&dir, &["-shared", "-fPIC", &naming, "-o", name, "lib.c"]);
+        compile(&dir, &["-o", "tool", "tool.c", name]);
+        let tool = dir.join("tool");
+        assert_eq!(launch_failure(&tool), None);
+
+        // A library that lacks what the program needs from it.
+        std::fs::remove_file(&library).unwrap();
+        std::fs::write(dir.join("other.c"), "int other(void) { return 0; }\n").unwrap();
+        compile(&dir, &["-shared", "-fPIC", &naming, "-o", name, "other.c"]);
+        let reason = launch_failure(&tool).expect("the function is gone");
+        assert!(reason.contains("answer"), "{reason}");
+
+        std::fs::remove_file(&library).unwrap();
+        let reason = launch_failure(&tool).expect("the library is gone");
+        assert!(reason.contains("libshdepstest.so"), "{reason}");
+        assert!(!reason.contains("needed by"), "{reason}");
+        // The wrapper itself starts, and passes on the exit status.
+        let wrapper = dir.join("wrapper");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\n'{}'\nexit $?\n", tool.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &wrapper,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(launch_failure(&wrapper), None);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn launch_reports_a_library_that_is_too_old() {
+        // The same check that fails for a C library older than the program's.
+        let dir = crate::test_support::temp_dir("launch-old-library");
+        std::fs::write(dir.join("lib.c"), "int answer(void) { return 0; }\n").unwrap();
+        std::fs::write(
+            dir.join("tool.c"),
+            "int answer(void);\nint main(void) { return answer(); }\n",
+        )
+        .unwrap();
+        let library = dir.join("libshdepstest.so");
+        let name = library.to_str().unwrap();
+        let build = |version: &str| {
+            std::fs::write(
+                dir.join("versions"),
+                format!("{version} {{ global: answer; }};\n"),
+            )
+            .unwrap();
+            let soname = format!("-Wl,-soname,{name}");
+            compile(
+                &dir,
+                &[
+                    "-shared",
+                    "-fPIC",
+                    &soname,
+                    "-Wl,--version-script,versions",
+                    "-o",
+                    name,
+                    "lib.c",
+                ],
+            );
+        };
+        build("TEST_2");
+        compile(&dir, &["-o", "tool", "tool.c", name]);
+        let tool = dir.join("tool");
+        assert_eq!(launch_failure(&tool), None);
+
+        std::fs::remove_file(&library).unwrap();
+        build("TEST_1");
+
+        assert_eq!(
+            launch_failure(&tool),
+            Some(format!("{name}: version `TEST_2' not found"))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn launch_drains_output_and_passes_the_environment() {
+        let status = |script: &str| {
+            let deadline = std::time::Instant::now() + LONG;
+            let child = super::spawn_launch(Path::new("/bin/sh"), &["-c", script], deadline);
+            let end = super::watch_launch(child.unwrap(), deadline)
+                .unwrap()
+                .expect("the program ends by itself");
+            assert!(end.stdout.is_empty());
+            (end.status, end.stderr)
+        };
+        // Far more than a pipe holds.
+        let (exit, stderr) = status(
+            "i=0; while [ $i -lt 4000 ]; do \
+             echo 0123456789012345678901234567890123456789012345678901234567890123; \
+             i=$((i + 1)); done >&2; exit 3",
+        );
+        assert_eq!(exit.code(), Some(3));
+        assert_eq!(stderr.len(), crate::start_failure::OUTPUT_LIMIT);
+        assert!(stderr.starts_with(b"0123456789"));
+
+        let (exit, stderr) = status("printf '%s' \"$PATH\" >&2");
+        assert!(exit.success());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            std::env::var("PATH").unwrap()
+        );
+        // The marker by which a supervisor finds what the program leaves behind.
+        let (_, stderr) = status(&format!(
+            "printf '%s' \"${}\" >&2",
+            crate::cancellation::BOUNDARY_ENV
+        ));
+        assert!(!stderr.is_empty());
     }
 
     #[test]

@@ -67,6 +67,7 @@ pub mod self_update;
 mod stale_remote;
 pub mod stamp;
 mod standalone_layout;
+mod start_failure;
 pub mod state;
 pub mod status;
 #[cfg(test)]
