@@ -1853,7 +1853,8 @@ fn recorded_repo_without_a_checkout_is_not_installed() {
 }
 
 #[test]
-fn missing_archive_root_behind_a_public_link_is_unmanaged() {
+fn missing_archive_root_behind_its_own_link_is_left_to_update() {
+    // Update recreates the root, so the only advice is to run it.
     let fixture = Fixture::new("missing-root");
     fixture.healthy_release("owner/tool", "tool");
     fs::remove_dir_all(fixture.path("share/owner/tool")).unwrap();
@@ -1866,21 +1867,14 @@ fn missing_archive_root_behind_a_public_link_is_unmanaged() {
     assert_exit(&output, 1);
     assert_eq!(
         keys(&output),
-        [
-            key(
-                "warn",
-                "owner/tool",
-                "dangling-binlink",
-                &fixture.path("bin/tool")
-            ),
-            key(
-                "fail",
-                "owner/tool",
-                "install-root-unmanaged",
-                &fixture.path("share/owner/tool")
-            ),
-        ]
+        [key(
+            "warn",
+            "owner/tool",
+            "dangling-binlink",
+            &fixture.path("bin/tool")
+        )]
     );
+    assert!(rows(&output)[0][4].contains("run 'shdeps update'"));
 }
 
 #[test]

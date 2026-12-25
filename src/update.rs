@@ -11411,9 +11411,10 @@ version() { printf 'saw-pkg\n'; }
 
     #[test]
     #[cfg(unix)]
-    fn update_github_release_refuses_missing_root_behind_its_own_link() {
-        // The launcher exception never extends to Shdeps' own dangling link:
-        // a removed root behind it stays a refusal, as before.
+    fn update_github_release_recreates_missing_root_behind_its_own_link() {
+        // A run killed between the two renames of the switch leaves exactly
+        // this: Shdeps' own link into a root that is gone. Without a repair
+        // every later update refused, and the command never came back.
         let mut fixture = Fixture::new("release-own-link-missing-root");
         fixture.write_lib();
         let runner = FakeRunner::default().with_success("uname", ["-m"], "x86_64\n");
@@ -11431,8 +11432,12 @@ version() { printf 'saw-pkg\n'; }
             },
         );
 
-        assert!(summary.has_errors(), "{summary:#?}");
-        assert!(!root.exists());
+        assert!(!summary.has_errors(), "{summary:#?}");
+        assert!(summary.items[0].changed);
+        assert!(root.join(".shdeps-release-layout").is_file());
+        let public = fixture.roots.bin_dir.join("tool");
+        assert_eq!(fs::read_link(&public).unwrap(), root.join("bin/tool"));
+        assert_eq!(fs::read(&public).unwrap(), b"v1");
     }
 
     #[test]

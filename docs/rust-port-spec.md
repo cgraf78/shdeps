@@ -979,7 +979,11 @@ Behavior:
   launcher is reinstalled rather than refused, since the launcher cannot be
   replaced, unless the link's immediate or resolved target lies in a marked
   archive root or a directory named like this root elsewhere (a relocated install base),
-  which is this dependency's old command and keeps the refusal; `health`
+  which is this dependency's old command and keeps the refusal. One whose root
+  (and parked root link) is gone behind Shdeps' own link into that root, as a
+  run killed between the renames of the switch leaves it, is reinstalled too:
+  nothing else brings the command back. That link must really dangle, and the
+  owner directory must not itself be a dangling link; `health`
   applies the same predicate so the two cannot drift. Clients can require this contract with
   the `release-archive-symlink-launcher-preservation-v1` capability; older
   Shdeps lacking it replaces such links on install. Raw and compressed

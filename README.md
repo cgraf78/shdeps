@@ -648,7 +648,7 @@ otherwise each problem is one line of exactly five tab-separated fields:
 | `not-executable`         | fail     | A public command resolves to a non-executable file                                           |
 | `dangling-link`          | warn     | A tracked man page or completion link (`<name>.links`) dangles                               |
 | `not-installed`          | warn     | A configured `github*`, `cargo`, `go`, `uv`, or `npm` dependency has no recorded install, or a `pkg` dependency's command is not on `PATH` (see below) |
-| `install-root-unmanaged` | fail     | `shdeps update` would refuse to upgrade a `github:release` root (symlinked, unmarked, missing behind a public link other than a client's symlink launcher, or corrupt marker) |
+| `install-root-unmanaged` | fail     | `shdeps update` would refuse to upgrade a `github:release` root (symlinked, unmarked, missing behind a public link other than shdeps' own or a client's symlink launcher, or corrupt marker) |
 | `archive-backup`         | warn     | An interrupted archive update left a `*.shdeps-archive-backup-*` sibling                     |
 | `deferred-post`          | warn     | A `post()` hook needed sudo without a terminal; run `shdeps update` from a terminal           |
 | `deferred-uninstall`     | warn     | An `uninstall()` hook needed sudo without a terminal; run `shdeps prune` from a terminal      |
