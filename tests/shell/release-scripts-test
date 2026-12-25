@@ -12,6 +12,8 @@
 # payload shdeps actually ships, that the smoke hook works, and that the
 # workflows wire the shared release contract the way this project needs.
 
+# shellcheck source=clean-env.sh
+. "$(dirname "$0")/clean-env.sh" || exit 1
 set -uo pipefail
 
 SHDEPS_DIR="$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)"

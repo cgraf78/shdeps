@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=clean-env.sh
+. "$(dirname "$0")/clean-env.sh" || exit 1
 set -u
 
 REPO_ROOT=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)
@@ -151,6 +153,49 @@ for suite in "$REPO_ROOT"/tests/shell/*-test; do
   fi
 done
 echo "PASS: every suite sources the home isolation"
+
+# A credential of the caller must not reach a test: not as a variable, not as
+# the name of a file, not inside an exported function, and not under a name
+# that Bash cannot unset. A mark inherited from another process proves nothing.
+planted="planted-value-that-no-test-may-see"
+cat >"$decoy/out/probe" <<SUITE
+#!/usr/bin/env bash
+. "$REPO_ROOT/tests/shell/clean-env.sh" || exit 1
+printf 'arguments:%s\n' "\$*"
+export -p
+declare -f
+env
+bash -c 'env; declare -f'
+SUITE
+chmod +x "$decoy/out/probe"
+seen=$(
+  # shellcheck disable=SC2329 # reaches the probe through the environment
+  planted_function() { : planted-value-that-no-test-may-see; }
+  export -f planted_function
+  env "GH_TOKEN=$planted" "FAKE_API_KEY=$planted" \
+    "SHDEPS_GITHUB_TOKEN_FILE=/$planted" "UNLISTED=$planted" \
+    "odd.token=$planted" "TEST_ENV_CLEAN_PID=1" \
+    "$decoy/out/probe" one "two  three"
+) || seen="probe failed: $seen"
+if [[ "$seen" != "arguments:one two  three"* || "$seen" == *"$planted"* ||
+  "$seen" == *TEST_ENV_CLEAN_PID* || "$seen" != *PATH=* ]]; then
+  echo "FAIL: a suite sees variables of its caller that are not listed:" >&2
+  # Names only: outside this test the values could be real.
+  grep -F "$planted" <<<"$seen" | cut -d= -f1 >&2
+  exit 1
+fi
+echo "PASS: a suite sees no credential of its caller"
+
+for path in "$REPO_ROOT"/tests/shell/*-test \
+  "$REPO_ROOT/scripts/smoke-install-bash32.sh"; do
+  first=$(awk '!/^#/ && !/^[[:space:]]*$/ { print; exit }' "$path")
+  # shellcheck disable=SC2016 # the text of the command, not its result
+  if [[ "$first" != '. "$(dirname "$0")/'*'clean-env.sh" || exit 1' ]]; then
+    echo "FAIL: the first command of ${path##*/} does not load clean-env.sh" >&2
+    exit 1
+  fi
+done
+echo "PASS: every suite starts with the listed variables only"
 
 for path in "$REPO_ROOT"/tests/shell/*-test; do
   suite=${path##*/}

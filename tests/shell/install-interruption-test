@@ -2,6 +2,8 @@
 # shellcheck disable=SC1091
 # Regression coverage for interruption-safe release activation in install.sh.
 
+# shellcheck source=clean-env.sh
+. "$(dirname "$0")/clean-env.sh" || exit 1
 set -uo pipefail
 
 SHDEPS_DIR=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)

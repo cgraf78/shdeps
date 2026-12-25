@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Exercise the checked-in examples through the same public contracts callers use.
 
+# shellcheck source=clean-env.sh
+. "$(dirname "$0")/clean-env.sh" || exit 1
 set -euo pipefail
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

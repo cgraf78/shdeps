@@ -15,6 +15,7 @@ program	scripts/smoke-install-bash32.sh
 program	scripts/smoke-release.sh
 program	scripts/termux-ci.sh
 program	shdeps.sh
+program	tests/shell/clean-env.sh
 program	tests/shell/completion-test
 program	tests/shell/examples-test
 program	tests/shell/helpers-test

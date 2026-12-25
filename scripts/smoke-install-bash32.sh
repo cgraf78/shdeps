@@ -10,6 +10,8 @@
 # installer can activate a Rust-era release archive before any modern Bash
 # library code is available.
 
+# shellcheck source=../tests/shell/clean-env.sh
+. "$(dirname "$0")/../tests/shell/clean-env.sh" || exit 1
 set -euo pipefail
 
 _die() {

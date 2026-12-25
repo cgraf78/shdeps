@@ -59,6 +59,10 @@ tests/shell/helpers-test && tests/shell/install-sh-test &&
 ```
 
 - The ignored `cli` tests are wall-clock budgets; run them serially.
+- Every shell suite and every cargo test binary starts through
+  `tests/shell/clean-env.sh` with the variables listed there and no others. Add
+  a new test switch to that list by its exact name, never a prefix, and never a
+  variable that holds or names a credential.
 - `lua-api-test`, `lua-bootstrap-test`, and the Lua part of `examples-test`
   skip without a standalone `lua`; the `zsh` part of `completion-test` skips
   without `zsh`. CI's `base` shell profile has no `lua` on any platform and no

@@ -5,12 +5,17 @@ around the Rust `shdeps` core.
 
 ## Layout
 
+- `clean-env.sh` starts a suite, or a cargo test binary, with a short list of
+  variables, so that no test sees a credential of whoever runs it. It is the
+  first command of every suite. A new switch for a test needs its exact name in
+  that list.
 - `helpers.sh` owns shared fixture setup and assertions.
 - `isolate.sh` gives a suite a scratch `HOME` and hides its caller's `SHDEPS_*`
   and `XDG_*` settings. `helpers.sh` applies it; a suite that does not source
   `helpers.sh` must source `isolate.sh` itself.
 - `helpers-test` verifies that shared temporary fixtures are reclaimed at exit,
-  and that the suites write nothing to their caller's home.
+  that the suites write nothing to their caller's home, and that a made-up
+  credential planted around a suite stays invisible in it.
 - `install-sh-test` covers `install.sh`, including sourceable bootstrap mode.
 - `install-interruption-test` covers interruption-safe release activation in
   `install.sh`.
