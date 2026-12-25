@@ -7,8 +7,14 @@
 //! calls drain the *other* hosts' unauthenticated quota too. Wrapping the
 //! transport keeps the policy in one place: resolver, prefetch, and per-dep
 //! paths all inherit it without plumbing.
+//!
+//! The same place remembers which release each repository calls its latest. A
+//! forced update asks that twice within seconds: once to choose the install
+//! method and once to check the release.
 
+use std::collections::BTreeMap;
 use std::io;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::http::{Client, HttpStatusError, is_github_api_url};
@@ -19,6 +25,9 @@ pub struct GatedClient<'a> {
     inner: &'a dyn Client,
     tripped: AtomicBool,
     saw_token: AtomicBool,
+    /// Where each redirect asked in this run led. Only real answers: a failed
+    /// request is tried again.
+    redirects: Mutex<BTreeMap<String, String>>,
 }
 
 impl<'a> GatedClient<'a> {
@@ -28,6 +37,7 @@ impl<'a> GatedClient<'a> {
             inner,
             tripped: AtomicBool::new(false),
             saw_token: AtomicBool::new(false),
+            redirects: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -122,7 +132,19 @@ impl Client for GatedClient<'_> {
         // The latest-release probe is a public github.com route, not a REST
         // API call. It neither spends the gated quota nor carries a token, so
         // it must remain available even after the API circuit breaker trips.
-        self.inner.redirect_location(url)
+        let known = self
+            .redirects
+            .lock()
+            .ok()
+            .and_then(|redirects| redirects.get(url).cloned());
+        if known.is_some() {
+            return Ok(known);
+        }
+        let location = self.inner.redirect_location(url)?;
+        if let (Some(location), Ok(mut redirects)) = (&location, self.redirects.lock()) {
+            redirects.insert(url.to_owned(), location.clone());
+        }
+        Ok(location)
     }
 
     fn is_local(&self) -> bool {
@@ -322,6 +344,66 @@ mod tests {
         assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
         assert!(!gate.tripped());
         assert!(!gate.saw_token());
+    }
+
+    /// Answers with the tag `vN` on the N-th call and fails or has no answer
+    /// where the URL says so.
+    struct CountingRedirects {
+        calls: AtomicUsize,
+    }
+
+    impl Client for CountingRedirects {
+        fn get(&self, _url: &str, _token: Option<&str>) -> io::Result<Vec<u8>> {
+            panic!("a redirect must not issue a body GET");
+        }
+
+        fn redirect_location(&self, url: &str) -> io::Result<Option<String>> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if url.contains("offline") {
+                return Err(io::Error::other("no route"));
+            }
+            Ok((!url.contains("no-release")).then(|| format!("{url}/v{call}")))
+        }
+    }
+
+    #[test]
+    fn gate_asks_for_the_latest_release_once_per_run_and_repository() {
+        let inner = CountingRedirects {
+            calls: AtomicUsize::new(0),
+        };
+        let gate = GatedClient::new(&inner);
+
+        for _ in 0..3 {
+            assert_eq!(
+                gate.redirect_location("one").unwrap().as_deref(),
+                Some("one/v1")
+            );
+        }
+        assert_eq!(
+            gate.redirect_location("two").unwrap().as_deref(),
+            Some("two/v2")
+        );
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+
+        let next_run = GatedClient::new(&inner);
+        assert_eq!(
+            next_run.redirect_location("one").unwrap().as_deref(),
+            Some("one/v3")
+        );
+    }
+
+    #[test]
+    fn gate_asks_again_after_a_redirect_without_an_answer() {
+        let inner = CountingRedirects {
+            calls: AtomicUsize::new(0),
+        };
+        let gate = GatedClient::new(&inner);
+
+        for _ in 0..2 {
+            assert!(gate.redirect_location("offline").is_err());
+            assert_eq!(gate.redirect_location("no-release").unwrap(), None);
+        }
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 4);
     }
 
     #[test]
