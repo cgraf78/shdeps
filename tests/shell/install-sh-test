@@ -14,6 +14,8 @@
 # of the full install/bootstrap path lives in `scripts/smoke-install-bash32.sh`
 # and the Rust integration suite.
 
+# shellcheck source=clean-env.sh
+. "$(dirname "$0")/clean-env.sh" || exit 1
 set -euo pipefail
 
 # Resolve the repo root from the test script's own location so the test

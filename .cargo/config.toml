@@ -1,0 +1,4 @@
+# Test binaries start with a short list of variables, so that a test never sees
+# a credential of whoever runs it. `cargo run` is not affected.
+[target.'cfg(unix)']
+runner = "tests/shell/clean-env.sh"

@@ -7,6 +7,8 @@
 # SC2311: scratch allocations check the returned status, and path assertions
 # deliberately capture helper output for comparison.
 
+# shellcheck source=clean-env.sh
+. "$(dirname "$0")/clean-env.sh" || exit 1
 set -uo pipefail
 
 SHDEPS_DIR="$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)"
@@ -693,22 +695,33 @@ _pred_rc=0
       exit 1
     fi
   }
-  _mk zero; : >"$_pred_dir/zero/shdeps"; : >"$_pred_dir/zero/.shdeps-install.json"
+  _mk zero
+  : >"$_pred_dir/zero/shdeps"
+  : >"$_pred_dir/zero/.shdeps-install.json"
   printf 'staging.1.2.3\n' >"$_pred_dir/zero/.shdeps-install-owner"
   _expect damaged "$_pred_dir/zero" zero-with-owner-marker
-  _mk manual; printf '{"method":"manual"}\n' >"$_pred_dir/manual/.shdeps-install.json"
+  _mk manual
+  printf '{"method":"manual"}\n' >"$_pred_dir/manual/.shdeps-install.json"
   : >"$_pred_dir/manual/install.sh"
   _expect not "$_pred_dir/manual" non-release-veto
-  _mk gitfile; : >"$_pred_dir/gitfile/shdeps"; printf 'gitdir: x\n' >"$_pred_dir/gitfile/.git"
+  _mk gitfile
+  : >"$_pred_dir/gitfile/shdeps"
+  printf 'gitdir: x\n' >"$_pred_dir/gitfile/.git"
   _expect not "$_pred_dir/gitfile" gitfile-veto
-  _mk foreign; : >"$_pred_dir/foreign/shdeps"; mkdir "$_pred_dir/foreign/photos"
+  _mk foreign
+  : >"$_pred_dir/foreign/shdeps"
+  mkdir "$_pred_dir/foreign/photos"
   _expect not "$_pred_dir/foreign" unknown-entry-veto
-  _mk fifo; : >"$_pred_dir/fifo/shdeps"; rm "$_pred_dir/fifo/.shdeps-install.json"
+  _mk fifo
+  : >"$_pred_dir/fifo/shdeps"
+  rm "$_pred_dir/fifo/.shdeps-install.json"
   mkfifo "$_pred_dir/fifo/.shdeps-install.json"
   _expect not "$_pred_dir/fifo" fifo-metadata-veto
-  _aux="$_pred_dir/auxonly"; mkdir -p "$_aux/man" "$_aux/completions" "$_aux/lua"
+  _aux="$_pred_dir/auxonly"
+  mkdir -p "$_aux/man" "$_aux/completions" "$_aux/lua"
   _expect not "$_aux" aux-only-no-anchor
-  _mk missing; rm "$_pred_dir/missing/shdeps.sh" "$_pred_dir/missing/.shdeps-install.json"
+  _mk missing
+  rm "$_pred_dir/missing/shdeps.sh" "$_pred_dir/missing/.shdeps-install.json"
   : >"$_pred_dir/missing/shdeps"
   _expect damaged "$_pred_dir/missing" missing-wrapper-metadata
   _mk complete
@@ -721,7 +734,8 @@ _pred_rc=0
   _expect not "$_pred_dir/complete" complete-bundle
   : >"$_pred_dir/complete/lua/shdeps/bootstrap.lua"
   _expect damaged "$_pred_dir/complete" zero-aux-payload
-  _case_dir="$_pred_dir/caseforeign"; mkdir -p "$_case_dir"
+  _case_dir="$_pred_dir/caseforeign"
+  mkdir -p "$_case_dir"
   printf 'x\n' >"$_case_dir/SHDEPS"
   printf 'x\n' >"$_case_dir/Shdeps.sh"
   printf 'x\n' >"$_case_dir/readme.md"

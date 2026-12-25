@@ -6,6 +6,8 @@
 # public `shdeps_*` functions, and verify the wrapper delegates to the Rust
 # binary without requiring callers to change.
 
+# shellcheck source=clean-env.sh
+. "$(dirname "$0")/clean-env.sh" || exit 1
 set -uo pipefail
 
 SHDEPS_DIR="$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)"
