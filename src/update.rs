@@ -851,6 +851,32 @@ where
         }
         blocked.insert(transition.name, transition.reason);
     }
+    // Every other method removes the managed checkout once it is installed.
+    // Decide before anything of the new method runs, so that the old install
+    // stays complete.
+    for entry in entries.iter().filter(|entry| {
+        entry.method != method::GITHUB_REPO
+            && active(entry, context.env)
+            // `NONE` skips the package on this host and removes nothing.
+            && !(entry.method == method::PKG
+                && config::resolve_override_for_runtime(
+                    &entry.name,
+                    &entry.aliases,
+                    Some(context.pkg_mgr),
+                    context.env.is_android(),
+                ) == "NONE")
+            && manifest
+                .get(&entry.name)
+                .is_some_and(|installed| installed.method == method::GITHUB_REPO)
+    }) {
+        let checkout = context
+            .roots
+            .install_dir
+            .join(config::canonical_name(&entry.name, method::GITHUB_REPO));
+        if let Some(detail) = update_repo::unpushed_commits(context.runner, &checkout) {
+            blocked.entry(entry.name.clone()).or_insert(detail);
+        }
+    }
     let unblocked_entries;
     let entries = if blocked.is_empty() {
         entries

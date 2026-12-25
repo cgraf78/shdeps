@@ -5,6 +5,7 @@
 //! is preserved and independently verified before a development clone may
 //! replace anything at the canonical managed path.
 
+use std::collections::BTreeSet;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -359,6 +360,15 @@ fn install_development(
     } = development;
     cancellation::check()?;
     verified.authorize(local_clone)?;
+    if replace_owned_destination {
+        if let Some(detail) = unpushed_commits(context.runner, install_dir) {
+            return Ok(Item::failed(
+                entry.name.clone(),
+                ItemReason::InstallFailed,
+                detail,
+            ));
+        }
+    }
 
     let previous_target = fs::read_link(install_dir).ok();
     let stamp_path = stamp::remote_path(&context.roots.state_dir, &entry.name, "repo");
@@ -1248,6 +1258,90 @@ fn has_unpublished_commits(runner: &impl Runner, dir: &Path) -> bool {
         .is_some_and(|count| count > 0)
 }
 
+/// Why a managed checkout must not be replaced: it holds commits that exist
+/// nowhere else. `None` when there are none or Git cannot tell.
+///
+/// Managed checkouts are Shdeps' to replace, but they accept commits (Shdeps
+/// even gives them an SSH push URL), and an unattended update may replace one
+/// without any config edit: a `github` dependency whose project publishes its
+/// first release, or a new development clone. Uncommitted files do not count,
+/// because hooks may build inside the checkout.
+pub(crate) fn unpushed_commits(runner: &impl Runner, dir: &Path) -> Option<String> {
+    // A link is a development clone, which only ever loses the link.
+    if !fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir())
+        || !dir.join(".git").is_dir()
+    {
+        return None;
+    }
+    // A shallow clone shares no history with a rewritten upstream, so its own
+    // tip looks like local work (see `has_unpublished_commits`). HEAD's reflog
+    // tells them apart: what arrived by clone or fast-forward came from there.
+    let received = git(runner, dir, &["log", "-g", "--format=%H %gs", "HEAD"])
+        .map(|output| output.stdout)
+        .unwrap_or_default();
+    // Git's own list of where a shallow history was cut covers a reflog that
+    // expired or was never kept.
+    let boundary = fs::read_to_string(dir.join(".git/shallow")).unwrap_or_default();
+    let received = received
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, action)| received_from_upstream(action))
+        .map(|(commit, _)| commit)
+        .chain(boundary.lines())
+        .collect::<BTreeSet<_>>();
+    let mut args = vec![
+        "rev-list",
+        "--count",
+        "HEAD",
+        "--branches",
+        // Without a wildcard Git reads this as `refs/stash/*`.
+        "--glob=refs/stas[h]",
+        "--not",
+        "--remotes",
+    ];
+    args.extend(received);
+    let count = || {
+        git(runner, dir, &args)?
+            .stdout
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|count| *count > 0)
+    };
+    count()?;
+    // The commits may have been published from elsewhere since the last fetch,
+    // and nothing else fetches a dependency that is kept back.
+    let _ = git_output_bounded(
+        runner,
+        dir,
+        &["fetch", "--quiet"],
+        Some(UPSTREAM_PROBE_TIMEOUT),
+    );
+    let count = count()?;
+    Some(format!(
+        "keeping {}: {count} commit(s) there are not upstream; publish them unchanged on the branch it tracks, or move the checkout away, then update again",
+        dir.display()
+    ))
+}
+
+/// Whether a reflog action of HEAD took over upstream's commit unchanged.
+///
+/// Only the forms Shdeps itself causes count, now and in older versions
+/// (`pull --ff-only`). A fast-forward to a named branch may be local work.
+fn received_from_upstream(action: &str) -> bool {
+    action.starts_with("clone: ")
+        || action
+            .strip_suffix(": Fast-forward")
+            .is_some_and(|command| {
+                command == "merge @{upstream}"
+                    || command.strip_prefix("pull").is_some_and(|options| {
+                        options
+                            .split(' ')
+                            .all(|word| word.is_empty() || word.starts_with('-'))
+                    })
+            })
+}
+
 /// Fetches the checkout's upstream, retrying once over the other GitHub
 /// transport. The reported failure is always the current origin's: that is
 /// the remote the checkout keeps using, so it is the one to act on.
@@ -2049,9 +2143,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        GitConfigEnv, install_existing, push_url_sync_redundant_with_configs, secure_clone_tree,
+        GitConfigEnv, has_unpublished_commits, install_existing,
+        push_url_sync_redundant_with_configs, received_from_upstream, secure_clone_tree,
         secure_managed_clone_permissions, sync_ssh_push_url, sync_ssh_push_url_with_configs,
-        upstream_branch_gone,
+        unpushed_commits, upstream_branch_gone,
     };
     use crate::config::Entry;
     use crate::hooks::BashCustomProbe;
@@ -3848,6 +3943,100 @@ mod tests {
             record.failure.reason,
             crate::stale_remote::Reason::UpstreamGone
         );
+    }
+
+    #[test]
+    fn unpushed_commits_counts_only_work_made_in_the_checkout() {
+        let fixture = Fixture::new("real-unpushed");
+        let checkout = RealCheckout::new(&fixture, "tool");
+        let dir = &checkout.install_dir;
+        let found = || unpushed_commits(&HermeticGit, dir);
+        assert_eq!(found(), None, "a new clone");
+
+        // Hooks may build in the checkout, so files alone never count.
+        fs::write(dir.join("built"), "output\n").unwrap();
+        fs::write(dir.join("README"), "edited\n").unwrap();
+        assert_eq!(found(), None, "uncommitted files");
+        fixture_git(dir, &["checkout", "--quiet", "README"]);
+
+        checkout.publish("two\n", &[]);
+        assert!(!run_existing(&fixture, &checkout).failed);
+        assert_eq!(found(), None, "after a fast-forward");
+
+        // The shallow checkout shares no history with the new upstream, but
+        // nobody worked in it. Counting this would block unattended hosts.
+        checkout.publish("rewritten\n", &["--amend"]);
+        fixture_git(dir, &["fetch", "--quiet"]);
+        assert!(has_unpublished_commits(&HermeticGit, dir));
+        assert_eq!(found(), None, "a rewritten upstream");
+
+        fixture_git(dir, &["checkout", "--quiet", "-b", "mine"]);
+        fixture_git(dir, &["commit", "--quiet", "--allow-empty", "-m", "mine"]);
+        let detail = found().expect("a commit on a side branch");
+        assert!(detail.contains("1 commit(s)"), "{detail}");
+        assert!(detail.contains(&dir.display().to_string()), "{detail}");
+
+        // This records a fast-forward of HEAD too, but to local work.
+        fixture_git(dir, &["checkout", "--quiet", "main"]);
+        fixture_git(dir, &["merge", "--quiet", "--ff-only", "mine"]);
+        fixture_git(dir, &["branch", "--quiet", "-D", "mine"]);
+        assert!(found().is_some(), "a merged side branch");
+
+        // Published from another clone: this checkout learns it by itself.
+        let mine = checkout.head();
+        fixture_git(
+            &checkout.origin,
+            &["fetch", "--quiet", &dir.display().to_string(), "HEAD"],
+        );
+        fixture_git(&checkout.origin, &["update-ref", "refs/heads/main", &mine]);
+        assert_eq!(found(), None, "published commits");
+
+        fs::write(dir.join("README"), "stashed\n").unwrap();
+        fixture_git(dir, &["stash", "--quiet"]);
+        assert!(found().is_some(), "a stash");
+        fixture_git(dir, &["stash", "drop", "--quiet"]);
+
+        // Reflogs expire, or a host never kept any.
+        let bare = Fixture::new("real-unpushed-no-reflog");
+        let fresh = RealCheckout::new(&bare, "tool");
+        fresh.publish("rewritten\n", &["--amend"]);
+        fixture_git(&fresh.install_dir, &["fetch", "--quiet"]);
+        fixture_git(
+            &fresh.install_dir,
+            &["reflog", "expire", "--expire=now", "--all"],
+        );
+        assert_eq!(
+            unpushed_commits(&HermeticGit, &fresh.install_dir),
+            None,
+            "a rewritten upstream without a reflog"
+        );
+        assert_eq!(
+            unpushed_commits(&HermeticGit, &fixture.roots.home.join("absent")),
+            None
+        );
+    }
+
+    #[test]
+    fn only_shdeps_own_fast_forwards_count_as_received() {
+        for action in [
+            "clone: from https://example.invalid/tool",
+            "merge @{upstream}: Fast-forward",
+            "pull: Fast-forward",
+            "pull --ff-only: Fast-forward",
+            "pull --quiet --ff-only: Fast-forward",
+        ] {
+            assert!(received_from_upstream(action), "{action}");
+        }
+        for action in [
+            "commit: mine",
+            "commit: work on Fast-forward",
+            "merge mine: Fast-forward",
+            "pull . mine: Fast-forward",
+            "pulled: Fast-forward",
+            "reset: moving to HEAD~1",
+        ] {
+            assert!(!received_from_upstream(action), "{action}");
+        }
     }
 
     #[test]
