@@ -604,6 +604,57 @@ and
 options, the matching
 .B SHDEPS_*
 environment variables, and the bootstrap file's own root.
+.SH RELEASE FOLDER
+With
+.B SHDEPS_RELEASE_DIR
+set,
+.BR "shdeps update" ,
+.BR "shdeps self-update" ,
+and hooks that call
+.B shdeps_github_release_install
+take releases from a local folder:
+.PP
+.RS
+.nf
+SHA256SUMS                          "<sha256>  <path>" for every other file
+<owner>/<repo>/releases.json        reply of the releases API, newest first
+<owner>/<repo>/<tag>/<asset name>   downloaded assets
+.fi
+.RE
+.PP
+.I <owner>/<repo>
+is the name in the config.
+The folder and
+.I SHA256SUMS
+must belong to the user, and nobody else may be able to write to them.
+A folder that cannot be used stops the command before it changes anything.
+.PP
+Only the source changes: selection, checksums, the start test, and the switch
+work as they do online.
+The first line of output says that the folder is used, even in quiet mode.
+No release is requested from GitHub, and
+.B curl
+is not needed.
+.PP
+A damaged file fails its own dependency only.
+A dependency that the folder does not have stays as it is, and fails if it is
+not installed yet.
+An older release does not replace a newer installed one, unless
+.B \-\-reinstall
+is used.
+.PP
+Packages,
+.B github:repo
+checkouts, language tools,
+.BR install.sh ,
+and downloads that hooks do themselves still need their own source.
+.PP
+To update an older shdeps that does not know the variable, unpack a newer
+archive elsewhere and run its
+.B shdeps self-update
+with
+.B SHDEPS_DIR
+set to the installation to update.
 .SH ENVIRONMENT
 .TP
 .B SHDEPS_CONF_DIR
@@ -707,6 +758,13 @@ and
 are unset, and read when shdeps needs it.
 A missing, unreadable, or empty file is skipped.
 Default: unset.
+.TP
+.B SHDEPS_RELEASE_DIR
+Absolute path of a local folder that takes the place of GitHub for every
+release, for machines without internet access.
+Default: unset.
+See
+.BR "RELEASE FOLDER" .
 .SH EXIT STATUS
 .TP
 .B 0

@@ -428,6 +428,21 @@ fn durable_transition_path(roots: &Roots, name: &str) -> PathBuf {
     durable_transition_dir(roots).join(format!("{}.json", durable_transition_stem(name)))
 }
 
+/// Whether an update was interrupted while it changed `entry` to a release.
+///
+/// Only another release install can finish that change. While nobody can say
+/// what the dependency has now, resolving `github` to anything else would fail
+/// until the release comes up again. The other direction needs no such rule:
+/// going back to an owned release retires the record.
+///
+/// A record that cannot be read says nothing here. The update that has to deal
+/// with it reports what is wrong.
+pub(crate) fn interrupted_change_to_release(entry: &Entry, roots: &Roots) -> bool {
+    read_durable_transition(&durable_transition_path(roots, &entry.name), roots).is_ok_and(
+        |record| record.target_method == method::GITHUB_RELEASE && record.target_cmd == entry.cmd,
+    )
+}
+
 fn durable_prepared_manifest_path(roots: &Roots, name: &str) -> PathBuf {
     durable_transition_dir(roots).join(format!("{}.manifest", durable_transition_stem(name)))
 }
@@ -2593,19 +2608,17 @@ fn install_with_prepared_and_commit(
     durable.mark_installing(roots)?;
     let mut item = install(durable.manifest_path())?;
     crate::cancellation::check()?;
-    if item.failed {
-        // The release installer reports these two before it changes anything.
-        // An open record would only make a later run fail in which `github`
-        // resolves to the old method again. What an earlier, interrupted
-        // attempt changed is not known here, so its record stays.
-        let untouched = matches!(
-            item.reason,
-            crate::update::ItemReason::ReleaseRefused
-                | crate::update::ItemReason::ReleaseCannotStart
-        );
-        if untouched && !retry {
+    // With nothing installed, the old method keeps its command and manifest
+    // row. An open record would only make a later run fail in which `github`
+    // resolves to the old method again. What an earlier, interrupted attempt
+    // changed is not known here, so its record stays.
+    if item.reason.installed_nothing() {
+        if !retry {
             durable.finish(roots)?;
         }
+        return Ok(item);
+    }
+    if item.failed {
         return Ok(item);
     }
     durable.mark_installed(entry, roots)?;

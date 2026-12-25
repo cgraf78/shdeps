@@ -24,12 +24,12 @@ use crate::extras;
 use crate::github_release_install;
 use crate::hook_toolkit::{self, RuntimeQuery, WrapperSpec};
 use crate::hooks;
-use crate::http::Curl;
 use crate::link_state::{self, Kind};
 use crate::method;
 use crate::pkg::{self, CommandSpec};
 use crate::platform;
 use crate::process::{self, Process, Runner};
+use crate::release_folder;
 use crate::runtime::{self, Overrides, ProcessEnv};
 use crate::update::Options;
 use crate::update_release::{self, ReleaseRequest};
@@ -472,6 +472,7 @@ where
     // empty prefetch object so token/freshness behavior stays identical to the
     // top-level update flow.
     let prefetch = update_release::Prefetch::default();
+    let source = release_folder::Source::from_env()?;
     let mut mutation = crate::hooks::MutationIntent::new(&roots.state_dir, &name);
     let outcome = {
         let mut request_context = update_release::RequestContext {
@@ -479,7 +480,7 @@ where
             runtime_env: &runtime_env,
             env_vars: &env_vars,
             runner: &Process,
-            client: &Curl,
+            client: &source,
             options,
             prefetch: &prefetch,
             prior_release: crate::github_release::owns_command(
@@ -487,6 +488,8 @@ where
                 &name,
                 cmd,
             ),
+            // A hook installs for its own dependency, whatever its method is.
+            replaced_method: None,
             check_launch: !options.reinstall
                 && std::env::var_os(crate::launch_probe::HOOK_REINSTALL_ENV)
                     .is_none_or(|value| value != "1"),
@@ -534,7 +537,10 @@ where
         }
         return Ok(1);
     }
-    if outcome.warning.is_some() {
+    if outcome
+        .warning
+        .is_some_and(|reason| reason != crate::update::ItemReason::NotInReleaseFolder)
+    {
         writeln!(stderr, "warning: {name}: {}", outcome.detail)?;
     }
     if outcome.changed {

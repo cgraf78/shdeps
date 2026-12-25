@@ -77,6 +77,9 @@ run `shdeps self-update`. A new shdeps release that cannot start on the system
 at all does not replace the installed one either; see
 [`github` installs](#github--automatic-github-install).
 
+To update a machine without internet access, see
+[Installing without internet access](#installing-without-internet-access).
+
 ### Uninstalling
 
 ```bash
@@ -197,6 +200,63 @@ that recorded owner and same-name updates refresh stale rows.
 | `SHDEPS_STATE_LOCK_TIMEOUT_SECS` | `1800`                                      | Max seconds a mutating command waits for another live `shdeps update`/`prune` holder before failing with lock metadata.                                                               |
 | `SHDEPS_CHECKOUT_LOCK_TIMEOUT_SECS` | `1800`                                   | Max seconds a `github:repo` mutation waits for the shared installer/Shdeps checkout lock. Values use the strict v1 grammar: a nonnegative decimal integer of at most 9 digits.          |
 | `SHDEPS_GITHUB_TOKEN_FILE` | unset                                         | File whose first line is a GitHub token, used when `GH_TOKEN` and `GITHUB_TOKEN` are unset |
+| `SHDEPS_RELEASE_DIR` | unset                                               | Folder that replaces GitHub for all releases; see [Installing without internet access](#installing-without-internet-access) |
+
+### Installing without internet access
+
+`SHDEPS_RELEASE_DIR` names a local folder that takes the place of GitHub for
+every release. Fill it on a machine with internet access, copy it, and run the
+usual commands:
+
+```bash
+SHDEPS_RELEASE_DIR=/srv/releases shdeps update
+SHDEPS_RELEASE_DIR=/srv/releases shdeps self-update
+```
+
+```text
+SHA256SUMS                          "<sha256>  <path>" for every other file
+<owner>/<repo>/releases.json        reply of the releases API, newest first
+<owner>/<repo>/<tag>/<asset name>   downloaded assets
+```
+
+- `<owner>/<repo>` is the name in your config, also for a repository that was
+  renamed since. `releases.json` is the unchanged reply of
+  `https://api.github.com/repos/<owner>/<repo>/releases`; one release is enough.
+- Ship the asset for the machine's system and CPU, and the checksum files that
+  the release has for it. More assets do no harm.
+- The path has to be absolute. The folder and `SHA256SUMS` have to belong to you,
+  and nobody else may be able to write to them. Otherwise the command stops
+  before it changes anything.
+
+Only the source changes. Choosing the asset, the checksum of the release itself,
+the start test, the switch, and keeping the old version work as they do online.
+`update` and `self-update` say in their first line that the folder is used, even
+with `SHDEPS_QUIET=1`, and installed versions end in `(release folder)`.
+
+Shdeps never mixes the two sources. With the variable set, no release is
+requested from GitHub, so `curl` is not needed. Without it, no folder is read.
+
+- A file that is damaged or missing in `SHA256SUMS` fails its own dependency
+  only.
+- A dependency that the folder does not have stays as it is, and so does its
+  install method. If it is not installed yet, it fails.
+- With the method `github`, a release that has no asset for the machine means a
+  source checkout, as it does online. That needs access to the repository.
+- An older release in the folder does not replace a newer installed one, unless
+  you use `--reinstall`.
+- The folder is read on every run. What is remembered of GitHub is not used.
+
+Everything that is not a release still needs its own source: packages,
+`github:repo` checkouts, the language tools, `install.sh`, and hooks that download
+something themselves. Hooks that call `shdeps_github_release_install` do use the
+folder.
+
+An older shdeps that does not know the variable can be updated by a newer one.
+Unpack the newer archive somewhere else and name the installation to update:
+
+```bash
+SHDEPS_RELEASE_DIR=/srv/releases SHDEPS_DIR=~/.local/share/shdeps /tmp/new/shdeps self-update
+```
 
 ## Install Methods
 

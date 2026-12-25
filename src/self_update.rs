@@ -138,6 +138,8 @@ pub enum ReleaseArchiveOutcome {
         /// Why it does not.
         obstacle: Obstacle,
     },
+    /// The release folder has no release of shdeps.
+    NotInFolder,
     /// No stable release was available.
     NoSelectableRelease,
     /// This host has no supported shdeps release artifact label.
@@ -167,7 +169,8 @@ impl ReleaseArchiveSummary {
         match self.outcome {
             ReleaseArchiveOutcome::Updated { .. }
             | ReleaseArchiveOutcome::Repaired { .. }
-            | ReleaseArchiveOutcome::NoUpdate { .. } => 0,
+            | ReleaseArchiveOutcome::NoUpdate { .. }
+            | ReleaseArchiveOutcome::NotInFolder => 0,
             ReleaseArchiveOutcome::Kept { .. }
             | ReleaseArchiveOutcome::NoSelectableRelease
             | ReleaseArchiveOutcome::UnsupportedPlatform
@@ -514,11 +517,22 @@ pub fn release_archive(
         .as_deref()
         .filter(|repo| !repo.is_empty())
         .unwrap_or("cgraf78/shdeps");
-    let token = github::token(env, runner);
-    let releases_json = client
-        .get(&github::releases_url(repo), token.as_deref())
-        .map_err(crate::Error::from)
-        .map_err(ReleaseArchiveFailure::Fetch)?;
+    let token = if client.is_local() {
+        None
+    } else {
+        github::token(env, runner)
+    };
+    let releases_json = match client.get(&github::releases_url(repo), token.as_deref()) {
+        Err(error) if crate::release_folder::is_not_in_folder(&error) => {
+            return Ok(ReleaseArchiveSummary {
+                dir: dir.to_path_buf(),
+                outcome: ReleaseArchiveOutcome::NotInFolder,
+            });
+        }
+        reply => reply
+            .map_err(crate::Error::from)
+            .map_err(ReleaseArchiveFailure::Fetch)?,
+    };
     cancellation::check()
         .map_err(crate::Error::from)
         .map_err(ReleaseArchiveFailure::Fetch)?;

@@ -749,6 +749,11 @@ impl Txn {
 }
 
 impl MutationIntent {
+    /// Whether the irreversible operation may have started.
+    pub(crate) fn started(&self) -> bool {
+        self.started
+    }
+
     pub(crate) fn new(state_dir: &Path, name: &str) -> Self {
         Self {
             state_dir: state_dir.to_path_buf(),

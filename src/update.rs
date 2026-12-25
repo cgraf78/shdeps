@@ -128,6 +128,12 @@ pub enum ItemReason {
     /// An installed release was kept because its update check could not fetch
     /// release metadata (rate limit, outage), so it may be out of date.
     ReleaseMetadataUnavailable,
+    /// The installed command was kept because the release folder has no release
+    /// of this dependency.
+    NotInReleaseFolder,
+    /// The installed command was kept because the release folder only has an
+    /// older release.
+    ReleaseFolderOlder,
     /// Package manager override disabled this dependency.
     PackageManagerOverride,
     /// Package is unavailable on this host/package manager.
@@ -143,6 +149,8 @@ pub enum ItemReason {
     MissingTool,
     /// Installer failed.
     InstallFailed,
+    /// Installer failed before it changed anything.
+    InstallNotStarted,
     /// Installer succeeded but produced no binary.
     MissingBinary,
     /// Custom hook was missing or unusable.
@@ -153,6 +161,23 @@ pub enum ItemReason {
     UnsupportedMethod,
     /// Generic fallback for details that are already self-explanatory.
     Other,
+}
+
+impl ItemReason {
+    /// Whether the installer changed nothing, so that a dependency still
+    /// belongs to the method that installed it before.
+    pub(crate) fn installed_nothing(self) -> bool {
+        matches!(
+            self,
+            Self::ReleaseAssetUnavailable
+                | Self::ReleaseRefused
+                | Self::ReleaseCannotStart
+                | Self::ReleaseMetadataUnavailable
+                | Self::NotInReleaseFolder
+                | Self::ReleaseFolderOlder
+                | Self::InstallNotStarted
+        )
+    }
 }
 
 impl Item {
@@ -1845,7 +1870,7 @@ where
             crate::hooks::mark_pending_post(&context.roots.state_dir, &item.name)?;
         }
         let post_required = !item.failed && txn.has_pending(&item.name)?;
-        let cleanup_error = if item.failed {
+        let cleanup_error = if item.failed || item.reason.installed_nothing() {
             None
         } else {
             cancellation::check()?;

@@ -39,6 +39,13 @@ pub trait Client: Sync {
     fn redirect_location(&self, _url: &str) -> io::Result<Option<String>> {
         Ok(None)
     }
+
+    /// Whether the answers come from a local folder instead of GitHub. They
+    /// then prove nothing about GitHub: callers must neither use nor write
+    /// what remembers its answers, such as freshness stamps.
+    fn is_local(&self) -> bool {
+        false
+    }
 }
 
 /// Error payload carrying the final HTTP status of a failed request.
