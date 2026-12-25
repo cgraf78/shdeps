@@ -330,6 +330,13 @@ code until the clone's branch divergence or connectivity problem is resolved.
 This warning is also emitted in JSONL progress so parent tools such as dotfiles
 managers cannot silently present the checkout as current.
 
+`shdeps update` does not replace a managed clone that holds commits its
+upstream lacks. When the method changes, when a `github` dependency switches to
+a release, or when a development clone appears, that dependency fails and keeps
+its old install until the commits are published unchanged on the tracked branch
+(a squash merge makes new ones) or the clone is moved away. Uncommitted files do not stop the change, since hooks may
+build in the clone.
+
 A managed (non-development) clone is refreshed with `git fetch` followed by
 `git merge --ff-only @{upstream}`, so a failure names its real cause: `fetch
 failed: <Git's first error line>`, `upstream branch deleted: <Git's line>`,

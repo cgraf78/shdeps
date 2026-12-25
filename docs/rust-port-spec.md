@@ -1117,6 +1117,16 @@ If a configured dependency's method differs from its manifest method:
   and no later than the journal's modification time. Without a birth time
   (Android, filesystems that store none) the device MUST match exactly.
   Journal formats stay unchanged so older releases can still read them.
+- Before a journal is created or an installer runs, `update` MUST refuse to
+  move a dependency off a managed `github:repo` checkout, or to replace that
+  checkout with a development link, while HEAD, a local branch, or the stash
+  holds commits that no remote-tracking ref contains. Only that dependency
+  fails. Commits that HEAD's reflog shows arriving by clone or by Shdeps' own
+  fast-forward are upstream's, as are those at the shallow boundary, so a
+  rewritten upstream of a shallow clone does not count. Before it refuses,
+  update fetches once with a time limit, because commits may have been
+  published from another clone. Commits inside a submodule and on the detached
+  HEAD of a linked worktree are not looked for.
 - Stageable methods (repo clones, release downloads) MUST stage the new
   artifact in a private location and verify it is present and runnable
   before the manifest swap.

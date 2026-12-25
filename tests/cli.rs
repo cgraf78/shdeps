@@ -5190,6 +5190,112 @@ install() {
     );
 }
 
+/// Installs `me/tool` from a local upstream and commits work in the checkout.
+fn managed_checkout_with_local_commit(name: &str) -> (Fixture, String) {
+    let fixture = Fixture::new(name);
+    let commit = |root: &Path, message: &str| {
+        for args in [
+            &["add", "--all"][..],
+            &[
+                "-c",
+                "user.name=Shdeps Test",
+                "-c",
+                "user.email=shdeps@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                message,
+            ],
+        ] {
+            assert_success(&run(fixture.git(root).args(args)));
+        }
+    };
+    let upstream = fixture.dir.join("upstream/tool");
+    fixture.write_executable("upstream/tool/bin/tool", "#!/bin/sh\necho tool 1.0\n");
+    assert_success(&run(fixture.git(&upstream).args([
+        "init",
+        "--quiet",
+        "--template=",
+    ])));
+    commit(&upstream, "initial");
+    let url = format!("file://{}", upstream.display());
+    fixture.write("conf/deps.conf", "me/tool github:repo\n");
+    assert_success(&run(fixture
+        .command(["update"])
+        .env("SHDEPS_TOOL_REPO", &url)));
+    fixture.write("share/me/tool/notes", "my work\n");
+    commit(&fixture.dir.join("share/me/tool"), "my work");
+    (fixture, url)
+}
+
+#[test]
+fn method_change_keeps_a_checkout_with_unpushed_commits() {
+    let (fixture, url) = managed_checkout_with_local_commit("unpushed-method-change");
+    fixture.write("conf/deps.conf", "me/tool custom\nother custom\n");
+    for name in ["me/tool", "other"] {
+        fixture.write(
+            format!("conf/hooks.d/{name}.sh"),
+            "exists() { return 1; }\ninstall() { : >\"$SHDEPS_STATE_DIR/${1##*/}-ran\"; }\n",
+        );
+    }
+    let update = || run(fixture.command(["update"]).env("SHDEPS_TOOL_REPO", &url));
+
+    let output = update();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(
+        shown.contains("1 commit(s) there are not upstream"),
+        "{shown}"
+    );
+    let checkout = fixture.dir.join("share/me/tool");
+    assert!(checkout.join("notes").is_file(), "{shown}");
+    assert!(!fixture.dir.join("state/tool-ran").exists(), "{shown}");
+    assert!(
+        fixture.dir.join("bin/tool").exists(),
+        "the old command works"
+    );
+    assert!(fixture.dir.join("state/other-ran").is_file(), "{shown}");
+    let manifest = fs::read_to_string(fixture.dir.join("state/manifest")).unwrap();
+    assert!(manifest.contains("me/tool|github:repo|"), "{manifest}");
+
+    // The advice the message gives must work.
+    let aside = fixture.dir.join("aside");
+    fs::rename(&checkout, &aside).unwrap();
+    let output = update();
+    assert_success(&output);
+    assert!(fixture.dir.join("state/tool-ran").is_file());
+    assert!(aside.join("notes").is_file());
+}
+
+#[test]
+fn development_clone_does_not_replace_a_checkout_with_unpushed_commits() {
+    let (fixture, url) = managed_checkout_with_local_commit("unpushed-development");
+    let checkout = fixture.dir.join("share/me/tool");
+    let clone = fixture.dir.join("git/tool");
+    assert_success(&run(fixture
+        .git(&fixture.dir)
+        .args(["clone", "--quiet", &url])
+        .arg(&clone)));
+    let update = || run(fixture.command(["update"]).env("SHDEPS_TOOL_REPO", &url));
+
+    let output = update();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(
+        shown.contains("1 commit(s) there are not upstream"),
+        "{shown}"
+    );
+    assert!(checkout.join("notes").is_file(), "{shown}");
+
+    fs::rename(&checkout, fixture.dir.join("aside")).unwrap();
+    assert_success(&update());
+    assert_eq!(fs::read_link(&checkout).unwrap(), clone);
+}
+
 #[test]
 fn timed_out_install_fails_only_its_own_dependency() {
     let fixture = Fixture::new("custom-hook-timeout-isolated");
