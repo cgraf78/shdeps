@@ -1152,8 +1152,8 @@ enum InstallingDisposition {
     /// Configuration resolved back to the untouched old install; recovery
     /// retires the record without running anything.
     Moot,
-    /// Recovery refuses the record, so update and prune fail until an
-    /// operator resolves it.
+    /// Recovery refuses the record until an operator resolves it: update fails
+    /// that dependency, and prune fails as a whole.
     Blocked(InstallingBlocker),
 }
 
@@ -1492,12 +1492,55 @@ fn pending_verdict(
 /// aliases or run installers, so no identity check is needed to leave those
 /// journals for a same-installer update. The moot retirement above applies to
 /// every caller, since it only deletes journal state.
+///
+/// Stops at the first refused record. [`recover_pending_transitions_with`]
+/// lets update fail only the dependency that owns it.
 pub(crate) fn recover_pending_transitions(
     entries: &[Entry],
     custom_fingerprints: &HashMap<String, Option<String>>,
     manifest_path: &Path,
     roots: &Roots,
     pkg: Option<(&str, bool)>,
+) -> Result<Vec<PendingCleanup>> {
+    recover_pending_transitions_with(
+        entries,
+        custom_fingerprints,
+        manifest_path,
+        roots,
+        pkg,
+        |refused| Err(std::io::Error::new(std::io::ErrorKind::InvalidData, refused.reason).into()),
+    )
+}
+
+/// An `Installing` record that recovery refuses and leaves untouched.
+#[derive(Debug)]
+pub(crate) struct RefusedTransition {
+    /// Dependency whose method change was interrupted.
+    pub(crate) name: String,
+    /// Method the interrupted change was installing.
+    pub(crate) target_method: String,
+    /// Command the interrupted change was installing.
+    pub(crate) target_cmd: String,
+    /// Operator-facing reason that names the record and the remedy.
+    pub(crate) reason: String,
+}
+
+/// [`recover_pending_transitions`] with the caller deciding what a refused
+/// `Installing` record means for the other dependencies.
+///
+/// Such a record concerns one dependency: its manifest row still names the old
+/// install, and its journal is kept. `refused` returns an error to stop here,
+/// or `Ok` to go on with the next record, and must then keep that dependency
+/// out of the run. Every other inconsistency (an unreadable record, a changed
+/// prepared manifest, an unknown manifest row) stays an error, because it says
+/// nothing reliable about which dependency it affects.
+pub(crate) fn recover_pending_transitions_with(
+    entries: &[Entry],
+    custom_fingerprints: &HashMap<String, Option<String>>,
+    manifest_path: &Path,
+    roots: &Roots,
+    pkg: Option<(&str, bool)>,
+    mut refused: impl FnMut(RefusedTransition) -> Result<()>,
 ) -> Result<Vec<PendingCleanup>> {
     let mut pending = Vec::new();
     for mut durable in durable_transitions(roots)? {
@@ -1530,13 +1573,12 @@ pub(crate) fn recover_pending_transitions(
                 // remains, so retire it exactly like a `Prepared` record
                 // instead of wedging every later update.
                 InstallingDisposition::Moot => durable.finish(roots)?,
-                InstallingDisposition::Blocked(blocker) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        blocker.message(&old.name, &durable.path),
-                    )
-                    .into());
-                }
+                InstallingDisposition::Blocked(blocker) => refused(RefusedTransition {
+                    name: old.name.clone(),
+                    target_method: durable.record.target_method.clone(),
+                    target_cmd: durable.record.target_cmd.clone(),
+                    reason: blocker.message(&old.name, &durable.path),
+                })?,
             }
             continue;
         }

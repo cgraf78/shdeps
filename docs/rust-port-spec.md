@@ -1145,7 +1145,11 @@ If a configured dependency's method differs from its manifest method:
   `Installing` journal whose configured target no longer matches MUST fail
   closed with a named remedy: restore the matching config entry and retry,
   or verify installed state, remove the stale `<sha256(name)>.json` (and
-  `.manifest`) record from `.method-transitions-v1/`, and retry. The one
+  `.manifest`) record from `.method-transitions-v1/`, and retry. In `update`
+  such a refusal (a changed target, a changed installer identity, or an
+  interrupted clone) MUST fail only the dependency that owns the journal:
+  its entry leaves the run, its old row and journal stay, and unrelated
+  dependencies are updated. `prune` still refuses as a whole. The one
   exception targets the bare-`github` resolution flip: a `github:release` ->
   `github:repo` journal whose config line now resolves (or was edited) back
   to the old `github:release` row, with the method the only difference, MUST

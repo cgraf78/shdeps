@@ -103,7 +103,8 @@ and
 (warn).
 .B blocked-transition
 marks an interrupted handoff that recovery refuses, so updates fail until it
-is resolved.
+is resolved. A method change that can still be read and classified fails only its
+own dependency.
 Later releases may add kinds, never columns; ignore unknown kinds.
 Exits 0 when healthy, 1 when problems are reported, and 3 when the report is
 incomplete because some state could not be read or the report could not be
