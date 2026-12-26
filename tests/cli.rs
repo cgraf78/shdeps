@@ -7060,6 +7060,287 @@ exit 4
     );
 }
 
+/// Updates one release tool whose download is up to `answers`, one shell
+/// command per try. `reply STATUS BODY [ETAG [CONTENT_RANGE]]` there is the
+/// server's answer, and `$file` the 21 bytes that it should deliver. The tool
+/// is a private one with a token when `token` is set. Returns the exit code of
+/// the update and one line per request for the file: its limits, where it went
+/// on, and whether it carried the token.
+fn update_with_download_tries(
+    name: &str,
+    token: Option<&str>,
+    answers: &[&str],
+) -> (Fixture, Option<i32>, String) {
+    let fixture = Fixture::new(name);
+    fixture.write("conf/deps.conf", "owner/tool github:release tool\n");
+    fixture.write("tmp/keep", "");
+    let asset = host_linux_asset("tool", "v1.0.0");
+    let release = release_json("v1.0.0", &[asset.as_str()]).replace(
+        r#"{"name""#,
+        r#"{"url":"https://api.github.com/repos/owner/tool/releases/assets/1","name""#,
+    );
+    fixture.write("release", &release);
+    let cases: String = answers
+        .iter()
+        .zip(1..)
+        .map(|(answer, attempt)| format!("{attempt}) {answer} ;;\n"))
+        .collect();
+    fixture.write_executable(
+        "fakebin/curl",
+        &format!(
+            r#"#!/usr/bin/env bash
+config=$(cat)
+dir=${{0%/fakebin/curl}}
+if [[ $config == *'"https://api.github.com/'* && $config != *releases/assets/1* ]]; then
+  cat "$dir/release"
+  exit
+fi
+limits=usual
+[[ "$*" != *51200* ]] || limits=tight
+[[ "$*" != *"--retry 3"*"--retry 0"* ]] || limits+=" once"
+from=0
+[[ ! $config =~ continue-at\ =\ ([0-9]+) ]] || from=${{BASH_REMATCH[1]}}
+token=
+[[ $config != *Authorization* ]] || token=" with token"
+echo "$limits from $from$token" >>"$dir/tries"
+headers=/dev/null
+[[ ! $config =~ dump-header\ =\ \"([^\"]*)\" ]] || headers=${{BASH_REMATCH[1]}}
+crlf=$'\r\n'
+file=$'#!/bin/sh\necho 1.0.0\n'
+reply() {{
+  printf 'HTTP/2 302 \r\netag: "redirect"\r\n\r\nHTTP/2 %s \r\n%s%s\r\n' \
+    "$1" "${{3:+etag: $3$crlf}}" "${{4:+content-range: bytes $4$crlf}}" >"$headers"
+  printf '%s\n%s\n' "$2" "$1"
+}}
+case $(grep -c from "$dir/tries") in
+{cases}*) echo "one try too many" >>"$dir/tries"; exit 7 ;;
+esac
+"#
+        ),
+    );
+    let mut command = fixture.command(["update"]);
+    command
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", fixture.dir.join("fakebin").display()),
+        )
+        .env("TMPDIR", fixture.dir.join("tmp"));
+    if let Some(token) = token {
+        fixture.write("token", token);
+        command.env("SHDEPS_GITHUB_TOKEN_FILE", fixture.dir.join("token"));
+    }
+    let output = command.output().unwrap();
+    let tries = fs::read_to_string(fixture.dir.join("tries")).unwrap_or_default();
+    let left: Vec<_> = fs::read_dir(fixture.dir.join("tmp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["keep"], "{name}: temporary files are left");
+    (fixture, output.status.code(), tries)
+}
+
+/// Asserts that the tool was installed, and as the whole file.
+fn assert_whole_file_installed(fixture: &Fixture, name: &str) {
+    let installed = fs::read_to_string(fixture.dir.join("bin/tool")).unwrap();
+    assert_eq!(installed, "#!/bin/sh\necho 1.0.0\n", "{name}");
+}
+
+const WHOLE_FILE: &str = r#"reply 200 "$file" '"new"'"#;
+const SLOW_AFTER_TEN_BYTES: &str = r#"reply 200 "${file:0:10}" '"a"'; exit 28"#;
+
+#[test]
+fn a_slow_download_goes_on_over_a_new_connection() {
+    let (fixture, code, tries) = update_with_download_tries(
+        "slow-download-goes-on",
+        None,
+        &[
+            SLOW_AFTER_TEN_BYTES,
+            r#"reply 206 "${file:10}" '"a"' 10-20/21"#,
+        ],
+    );
+    assert_eq!(
+        (code, tries.as_str()),
+        (Some(0), "tight once from 0\nusual once from 10\n")
+    );
+    assert_whole_file_installed(&fixture, "slow-download-goes-on");
+}
+
+/// Two parts are joined only when the server says that it sent the rest of the
+/// same file. curl exits 0 for some answers that are neither.
+#[test]
+fn a_slow_download_starts_again_unless_the_rest_surely_belongs_to_it() {
+    for (name, rest) in [
+        ("slow-rest-no-ranges", r#"reply 200 "" '"a"'; exit 33"#),
+        ("slow-rest-error", r#"reply 416 ""; exit 22"#),
+        ("slow-rest-empty-416", r#"reply 416 "" '"a"'"#),
+        ("slow-rest-empty-200", r#"reply 200 "" '"a"'"#),
+        (
+            "slow-rest-not-a-part",
+            r#"reply 200 "other bytes" '"a"' 10-20/21"#,
+        ),
+        ("slow-rest-no-content", r#"reply 204 "" '"a"'"#),
+        (
+            "slow-rest-other-file",
+            r#"reply 206 "other bytes" '"b"' 10-20/21"#,
+        ),
+        (
+            "slow-rest-no-etag",
+            r#"reply 206 "other bytes" "" 10-20/21"#,
+        ),
+        (
+            "slow-rest-short",
+            r#"reply 206 "${file:10:3}" '"a"' 10-12/21"#,
+        ),
+        (
+            "slow-rest-cut",
+            r#"reply 206 "${file:10:3}" '"a"' 10-20/21"#,
+        ),
+        (
+            "slow-rest-other-part",
+            r#"reply 206 "${file:0:11}" '"a"' 0-10/21"#,
+        ),
+        (
+            "slow-rest-unknown-part",
+            r#"reply 206 "${file:0:11}" '"a"' '*/21'"#,
+        ),
+        (
+            "slow-rest-unknown-size",
+            r#"reply 206 "${file:10:3}" '"a"' '10-12/*'"#,
+        ),
+        ("slow-rest-no-part", r#"reply 206 "${file:10}" '"a"'"#),
+        (
+            "slow-rest-lost",
+            r#"reply 206 "${file:10}" '"a"' 10-20/21; exit 18"#,
+        ),
+        ("slow-rest-dropped", r#"printf '\n000\n'; exit 52"#),
+        (
+            "slow-rest-slow",
+            r#"reply 206 "${file:10}" '"a"' 10-20/21; exit 28"#,
+        ),
+    ] {
+        let (fixture, code, tries) =
+            update_with_download_tries(name, None, &[SLOW_AFTER_TEN_BYTES, rest, WHOLE_FILE]);
+        assert_eq!(
+            (code, tries.as_str()),
+            (
+                Some(0),
+                "tight once from 0\nusual once from 10\nusual from 0\n"
+            ),
+            "{name}"
+        );
+        assert_whole_file_installed(&fixture, name);
+    }
+}
+
+#[test]
+fn a_slow_download_starts_again_when_nothing_can_be_kept() {
+    for (name, first) in [
+        ("slow-start-no-etag", r#"reply 200 "${file:0:10}"; exit 28"#),
+        (
+            "slow-start-weak-etag",
+            r#"reply 200 "${file:0:10}" 'W/"a"'; exit 28"#,
+        ),
+        ("slow-start-nothing", r#"reply 200 "" '"a"'; exit 28"#),
+        (
+            "slow-start-error-page",
+            r#"reply 503 "${file:0:10}" '"a"'; exit 28"#,
+        ),
+        ("slow-start-no-answer", r#"printf '\n000\n'; exit 28"#),
+    ] {
+        let (fixture, code, tries) = update_with_download_tries(name, None, &[first, WHOLE_FILE]);
+        assert_eq!(
+            (code, tries.as_str()),
+            (Some(0), "tight once from 0\nusual from 0\n"),
+            "{name}"
+        );
+        assert_whole_file_installed(&fixture, name);
+    }
+}
+
+#[test]
+fn a_download_changes_a_slow_connection_only_once() {
+    let (fixture, code, tries) = update_with_download_tries(
+        "slow-download-once",
+        None,
+        &[
+            SLOW_AFTER_TEN_BYTES,
+            SLOW_AFTER_TEN_BYTES,
+            SLOW_AFTER_TEN_BYTES,
+        ],
+    );
+    assert_eq!(
+        (code, tries.as_str()),
+        (
+            Some(1),
+            "tight once from 0\nusual once from 10\nusual from 0\n"
+        )
+    );
+    assert!(!fixture.dir.join("bin/tool").exists());
+}
+
+#[test]
+fn a_download_keeps_the_usual_retries_for_passing_failures() {
+    let passing = [408, 429, 500, 502, 503, 504, 522, 524]
+        .map(|status| (status.to_string(), format!(r#"reply {status} ""; exit 22"#)));
+    // 5 and 6 are names that did not resolve, and 23 is a file for the headers
+    // that curl could not open.
+    let unanswered = [5, 6, 23].map(|code| {
+        (
+            format!("exit-{code}"),
+            format!(r#"printf '\n000\n'; exit {code}"#),
+        )
+    });
+    for (name, failure) in passing.into_iter().chain(unanswered) {
+        let (_fixture, code, tries) = update_with_download_tries(
+            &format!("download-passing-{name}"),
+            None,
+            &[&failure, WHOLE_FILE],
+        );
+        assert_eq!(
+            (code, tries.as_str()),
+            (Some(0), "tight once from 0\nusual from 0\n"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_download_that_the_server_refuses_is_not_tried_again() {
+    for (name, failure) in [
+        ("download-missing", r#"reply 404 ""; exit 22"#),
+        ("download-credentials", r#"reply 401 ""; exit 22"#),
+        ("download-proxy-login", r#"reply 407 ""; exit 56"#),
+    ] {
+        let (_fixture, code, tries) =
+            update_with_download_tries(name, None, &[failure, WHOLE_FILE]);
+        assert_eq!(
+            (code, tries.as_str()),
+            (Some(1), "tight once from 0\n"),
+            "{name}"
+        );
+    }
+}
+
+/// The one request for a file that carries a token keeps the usual limits, and
+/// is never repeated by shdeps, however it ends.
+#[test]
+fn a_download_with_a_token_never_changes_its_connection() {
+    let missing = r#"reply 404 ""; exit 22"#;
+    for (name, answer, expected) in [
+        ("token-download-works", WHOLE_FILE, Some(0)),
+        ("token-download-slow", SLOW_AFTER_TEN_BYTES, Some(1)),
+        ("token-download-busy", r#"reply 503 ""; exit 22"#, Some(1)),
+    ] {
+        let (_fixture, code, tries) =
+            update_with_download_tries(name, Some("made-up-token"), &[missing, answer, WHOLE_FILE]);
+        assert_eq!(
+            (code, tries.as_str()),
+            (expected, "tight once from 0\nusual from 0 with token\n"),
+            "{name}"
+        );
+    }
+}
+
 /// Four release tools whose downloads run `script` on a terminal. It finds
 /// `$tool` (0 to 3), `$dir` for its own files, and `in_foreground`, which says
 /// whether the terminal is with this download.

@@ -7,8 +7,12 @@
 //! via stdin config rather than the command line that other local processes can
 //! inspect with `ps`.
 
+use std::fs::{self, OpenOptions};
 use std::io;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cancellation;
 
@@ -147,6 +151,32 @@ const CURL_STALL_ARGS: [&str; 8] = [
     "3",
 ];
 
+/// Tighter limits for the first try of a release file, after [`CURL_STALL_ARGS`].
+///
+/// Now and then one connection crawls at a few KB/s for minutes, because its
+/// route loses packets, while a new one to the same server is a hundred times
+/// faster. So a try that stays below 50 KB/s for ten seconds is given up, and
+/// [`download`] goes on over a new connection with the usual limits. On a line
+/// that is slow as a whole, that costs one more request, since the data so far
+/// is kept.
+const CURL_FIRST_TRY_ARGS: [&str; 6] = [
+    "--speed-limit",
+    "51200",
+    "--speed-time",
+    "10",
+    "--retry",
+    "0",
+];
+
+/// For the request that fetches the rest of a file, after [`CURL_STALL_ARGS`].
+///
+/// curl must not try again by itself here: it would append the new body to the
+/// part that is already on stdout.
+const CURL_REST_ARGS: [&str; 2] = ["--retry", "0"];
+
+/// curl's exit code for a transfer that was too slow or timed out.
+const CURL_TIMED_OUT: i32 = 28;
+
 const CURL_GET_ARGS: [&str; 6] = [
     "--fail",
     "--silent",
@@ -216,9 +246,175 @@ impl Curl {
         accept: GithubAccept,
     ) -> io::Result<Vec<u8>> {
         let config = curl_config(url, token, accept)?;
+        // Only requests to the API carry a token.
+        if !is_github_api_url(url) {
+            return download(&config);
+        }
         let output = run_curl(&CURL_GET_ARGS, &[], &config)?;
         response(output)
     }
+}
+
+/// Fetches a file without credentials, and changes the connection once when
+/// the first one is too slow (see [`CURL_FIRST_TRY_ARGS`]).
+///
+/// Whatever goes wrong with the first connection or with the rest of the file,
+/// the last word has one request for the whole file with the usual limits and
+/// retries, unless the server gave a lasting answer such as 404.
+fn download(config: &str) -> io::Result<Vec<u8>> {
+    let headers = HeaderFile::create();
+    let first_config = match &headers {
+        Some(headers) => format!("{config}{}", headers.config_line),
+        None => config.to_owned(),
+    };
+    let first = run_curl(&CURL_GET_ARGS, &CURL_FIRST_TRY_ARGS, &first_config)?;
+    if first.status.code() == Some(CURL_TIMED_OUT) {
+        let (body, status) = split_status_suffix(first.stdout);
+        if let Some(headers) = headers.filter(|_| status == Some(200) && !body.is_empty()) {
+            if let Some(whole) = finish(config, body, &headers)? {
+                return Ok(whole);
+            }
+        }
+    } else {
+        match response(first) {
+            Err(error) if may_still_succeed(&error) => {}
+            result => return result,
+        }
+    }
+    response(run_curl(&CURL_GET_ARGS, &[], config)?)
+}
+
+/// Fetches what is missing after `body` and returns the whole file, or `None`
+/// unless the server proves that both parts together are the file: it must
+/// answer with a part (206) of a file with the same `ETag`, and this part must
+/// be all that was missing. A file can be replaced under its name at any time,
+/// a server or cache may send less than was asked for, and curl exits 0 for
+/// these answers and for an empty one.
+fn finish(config: &str, mut body: Vec<u8>, headers: &HeaderFile) -> io::Result<Option<Vec<u8>>> {
+    let Some(etag) = headers.last().strong_etag() else {
+        return Ok(None);
+    };
+    let config = format!(
+        "{config}{}continue-at = {}\n",
+        headers.config_line,
+        body.len()
+    );
+    let output = run_curl(&CURL_GET_ARGS, &CURL_REST_ARGS, &config)?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let (rest, status) = split_status_suffix(output.stdout);
+    let answer = headers.last();
+    if status != Some(206)
+        || answer.strong_etag() != Some(etag)
+        || answer.content_range != Some(rest_of_file(body.len(), rest.len()))
+    {
+        return Ok(None);
+    }
+    body.extend(rest);
+    Ok(Some(body))
+}
+
+/// The `Content-Range` of an answer with the last `length` bytes of a file, of
+/// which the first `offset` bytes are known.
+fn rest_of_file(offset: usize, length: usize) -> String {
+    let total = offset + length;
+    format!("bytes {offset}-{}/{total}", total.saturating_sub(1))
+}
+
+/// A private temporary file into which curl writes the headers of a response.
+struct HeaderFile {
+    path: PathBuf,
+    /// Makes curl write there; each request starts the file anew.
+    config_line: String,
+}
+
+impl HeaderFile {
+    /// `None` when there is no place for it. A slow download then starts again
+    /// instead of going on.
+    fn create() -> Option<Self> {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+
+        let path = std::env::temp_dir().join(format!(
+            "shdeps-headers.{}.{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut config_line = String::new();
+        push_config_line(&mut config_line, "dump-header", path.to_str()?).ok()?;
+        // `create_new` refuses a file or link that someone else put there.
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .ok()?;
+        Some(Self { path, config_line })
+    }
+
+    /// The headers of the last response, which is the one after all redirects.
+    /// None of them when the file cannot be read.
+    fn last(&self) -> LastResponse {
+        LastResponse::parse(&String::from_utf8_lossy(
+            &fs::read(&self.path).unwrap_or_default(),
+        ))
+    }
+}
+
+impl Drop for HeaderFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// What the last of several responses says about the file it carries.
+#[derive(Default)]
+struct LastResponse {
+    etag: Option<String>,
+    content_range: Option<String>,
+}
+
+impl LastResponse {
+    fn parse(headers: &str) -> Self {
+        let mut last = Self::default();
+        for line in headers.lines() {
+            if line.starts_with("HTTP/") {
+                last = Self::default();
+            } else if let Some((name, value)) = line.split_once(':') {
+                let value = || Some(value.trim().to_owned());
+                if name.eq_ignore_ascii_case("etag") {
+                    last.etag = value();
+                } else if name.eq_ignore_ascii_case("content-range") {
+                    last.content_range = value();
+                }
+            }
+        }
+        last
+    }
+
+    /// A weak `ETag` does not promise the same bytes, so it counts as none.
+    fn strong_etag(&self) -> Option<String> {
+        self.etag.clone().filter(|etag| etag.starts_with('"'))
+    }
+}
+
+/// Whether another request can still succeed: curl's `--retry` would try again,
+/// which the first try does not do by itself, or curl could not open the file
+/// for the headers (23), which only the first try asks for.
+fn may_still_succeed(error: &io::Error) -> bool {
+    matches!(
+        status_of(error),
+        Some(408 | 429 | 500 | 502 | 503 | 504 | 522 | 524)
+    ) || matches!(curl_code_of(error), Some(5 | 6 | 23))
+}
+
+fn status_of(error: &io::Error) -> Option<u16> {
+    let payload = error.get_ref()?.downcast_ref::<HttpStatusError>()?;
+    Some(payload.status())
+}
+
+fn curl_code_of(error: &io::Error) -> Option<i32> {
+    error.get_ref()?.downcast_ref::<CurlError>()?.code()
 }
 
 fn run_curl(args: &[&str], request_bounds: &[&str], config: &str) -> io::Result<Output> {
@@ -439,6 +635,36 @@ mod tests {
             curl_config("https://example/\nheader = bad", None, GithubAccept::Json).unwrap_err();
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn only_the_last_response_describes_the_file() {
+        let redirect =
+            "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 302 \r\netag: \"a\"\r\n\r\n";
+        for (last, expected) in [
+            ("HTTP/2 200 \r\netag: \"b\"\r\n\r\n", Some("\"b\"")),
+            (
+                "HTTP/1.1 206 Partial Content\r\nETag:\"b:c\"\r\n",
+                Some("\"b:c\""),
+            ),
+            ("HTTP/2 200 \r\netag: W/\"b\"\r\n\r\n", None),
+            ("HTTP/2 200 \r\ncontent-length: 5\r\n\r\n", None),
+        ] {
+            assert_eq!(
+                super::LastResponse::parse(&format!("{redirect}{last}"))
+                    .strong_etag()
+                    .as_deref(),
+                expected,
+                "{last:?}"
+            );
+        }
+        assert_eq!(super::LastResponse::parse("").strong_etag(), None);
+
+        let range = |headers: &str| super::LastResponse::parse(headers).content_range;
+        let first = "HTTP/1.1 206 \r\nContent-Range: bytes 5-9/10\r\n\r\n";
+        assert_eq!(range(first).as_deref(), Some("bytes 5-9/10"));
+        assert_eq!(range(&format!("{first}HTTP/1.1 206 \r\n\r\n")), None);
+        assert_eq!(super::rest_of_file(5, 5), "bytes 5-9/10");
     }
 
     #[test]
