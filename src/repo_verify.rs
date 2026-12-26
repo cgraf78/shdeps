@@ -1176,7 +1176,7 @@ fn reject_extra_worktree_entries<'a>(
 
 /// Rejects every link, special file, or hardlinked regular inode inside .git so
 /// later verified Git/config/permission work cannot escape the managed root.
-fn validate_candidate_metadata_tree(root: &Path) -> io::Result<()> {
+pub(crate) fn validate_candidate_metadata_tree(root: &Path) -> io::Result<()> {
     let git_dir = root.join(".git");
     let mut stack = vec![git_dir.clone()];
     let mut visited = 0;

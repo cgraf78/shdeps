@@ -435,6 +435,17 @@ if the retry fetched; otherwise origin is restored. The retry runs detached
 from the terminal, so it fails instead of prompting. Explicit SSH or
 non-GitHub `SHDEPS_<NAME>_REPO` origins are never rewritten.
 
+Git deletes a changed file and writes it again, and a command that starts in
+that moment would fail. While the merge runs, the clone's public commands
+therefore lead to a copy of the old version in `.git/shdeps-previous`. After an
+update that was killed they stay there and work; the next one leads them back.
+The copy is kept until the next new version arrives, for programs that still run
+from it. A program that starts during the merge finds the files beside it in the
+copy: what it writes there is lost, and it is not in a Git worktree. A clone is
+updated without a copy when it has more than 2,000 files and folders or 32 MiB,
+when it holds symlinks, special files or read-only folders, or when less than
+256 MiB would stay free.
+
 Repository-root publication and replacement uses a private same-parent recovery
 journal while the shared checkout lock is held whenever an owned managed
 directory and a development symlink change places. The same recovery also
