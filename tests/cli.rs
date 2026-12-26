@@ -7088,8 +7088,19 @@ if [[ $config == *'"https://api.github.com/'* ]]; then
   cat "$dir/release$tool"
   exit
 fi
+# process PID: set `state` and `terminal_group`. Small Linux images have no `ps`.
+process() {{
+  if [[ -d /proc/self ]]; then
+    local stat rest
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    rest=${{stat##*) }}
+    read -r state _ _ _ _ terminal_group _ <<<"$rest"
+  else
+    read -r state terminal_group <<<"$(ps -o stat= -o tpgid= -p "$1")"
+  fi
+}}
 in_foreground() {{
-  [[ $(ps -o tpgid= -p "$$" | tr -d ' ') == "$$" ]]
+  process "$$" && [[ $terminal_group == "$$" ]]
 }}
 # wait_until SECONDS COMMAND...
 wait_until() {{
@@ -7200,7 +7211,7 @@ fn a_program_that_was_stopped_while_it_waited_for_the_terminal_goes_on() {
   [[ -e $dir/has-terminal ]] || in_foreground
 }
 stopped() {
-  [[ -s $dir/stopped && $(ps -o stat= -p "$(<"$dir/stopped")") == *T* ]]
+  [[ -s $dir/stopped ]] && process "$(<"$dir/stopped")" && [[ $state == T* ]]
 }
 wait_until 20 chosen || echo 'no download got the terminal' >>"$dir/problem"
 if in_foreground; then
