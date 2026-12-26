@@ -33,6 +33,25 @@ const SIGNAL_CLOSED: i32 = -1;
 // before KILL (see `grace_discovery_walk`).
 #[cfg(unix)]
 const GRACE: Duration = Duration::from_millis(250);
+
+/// Keeps the grace from ending before the file named by
+/// `SHDEPS_TEST_TERM_GRACE_UNTIL` exists, in debug builds only.
+///
+/// Some tests watch what a process sees between TERM and KILL. On a busy host
+/// it may not get to run at all in [`GRACE`], so they let it write that file
+/// when it has seen it. The bound only matters when that never happens.
+#[cfg(unix)]
+fn hold_grace_for_test(started: Instant, deadline: &mut Instant) {
+    const BOUND: Duration = Duration::from_secs(20);
+    if !cfg!(debug_assertions) || started.elapsed() >= BOUND {
+        return;
+    }
+    if std::env::var_os("SHDEPS_TEST_TERM_GRACE_UNTIL")
+        .is_some_and(|path| !std::path::Path::new(&path).exists())
+    {
+        *deadline = Instant::now() + GRACE;
+    }
+}
 // Killed descendants still need to be observed twice and adopted children
 // reaped. Keep that verification bounded but give loaded/slow procfs systems
 // enough room for two fresh scans; the TERM grace deadline stays 250ms
@@ -2656,13 +2675,18 @@ fn stop_boundary(
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let grace_cap = grace_walk_cap(graceful_deadline, first_signal);
     // Fresh-discovery walks refund their excess to this deadline.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut graceful_deadline = graceful_deadline;
+    let grace_started = Instant::now();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let exact_grace_delivery = exact_descendant_authority_available();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut next_fresh_discovery = Instant::now();
-    while Instant::now() < graceful_deadline {
+    // Hold before each check: a pass that was slow for lack of CPU must not end
+    // the grace either.
+    while {
+        hold_grace_for_test(grace_started, &mut graceful_deadline);
+        Instant::now() < graceful_deadline
+    } {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let observed = {
             if exact_grace_delivery && Instant::now() >= next_fresh_discovery {
@@ -2831,13 +2855,18 @@ fn stop_reaped_boundary(
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let grace_cap = grace_walk_cap(graceful_deadline, first_signal);
     // Fresh-discovery walks refund their excess to this deadline.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut graceful_deadline = graceful_deadline;
+    let grace_started = Instant::now();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let exact_grace_delivery = exact_descendant_authority_available();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut next_fresh_discovery = Instant::now();
-    while Instant::now() < graceful_deadline {
+    // Hold before each check: a pass that was slow for lack of CPU must not end
+    // the grace either.
+    while {
+        hold_grace_for_test(grace_started, &mut graceful_deadline);
+        Instant::now() < graceful_deadline
+    } {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let observed = {
             if exact_grace_delivery && Instant::now() >= next_fresh_discovery {
