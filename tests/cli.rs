@@ -7060,6 +7060,221 @@ exit 4
     );
 }
 
+/// Four release tools whose downloads run `script` on a terminal. It finds
+/// `$tool` (0 to 3), `$dir` for its own files, and `in_foreground`, which says
+/// whether the terminal is with this download.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn terminal_downloads(name: &str, script: &str) -> (Fixture, Command) {
+    let fixture = Fixture::new(name);
+    let conf: String = (0..4)
+        .map(|tool| format!("owner/tool{tool} github:release tool{tool}\n"))
+        .collect();
+    fixture.write("conf/deps.conf", &conf);
+    for tool in 0..4 {
+        let asset = host_linux_asset(&format!("tool{tool}"), "v1.0.0");
+        let json = release_json("v1.0.0", &[asset.as_str()])
+            .replace("owner/tool/", &format!("owner/tool{tool}/"));
+        fixture.write(format!("downloads/release{tool}"), &json);
+    }
+    fixture.write_executable(
+        "fakebin/curl",
+        &format!(
+            r#"#!/usr/bin/env bash
+config=$(cat)
+dir=$SHDEPS_TEST_DOWNLOADS
+[[ $config =~ owner/tool([0-9]) ]] || exit 22
+tool=${{BASH_REMATCH[1]}}
+if [[ $config == *'"https://api.github.com/'* ]]; then
+  cat "$dir/release$tool"
+  exit
+fi
+# process PID: set `state` and `terminal_group`. Small Linux images have no `ps`.
+process() {{
+  if [[ -d /proc/self ]]; then
+    local stat rest
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    rest=${{stat##*) }}
+    read -r state _ _ _ _ terminal_group _ <<<"$rest"
+  else
+    read -r state terminal_group <<<"$(ps -o stat= -o tpgid= -p "$1")"
+  fi
+}}
+in_foreground() {{
+  process "$$" && [[ $terminal_group == "$$" ]]
+}}
+# wait_until SECONDS COMMAND...
+wait_until() {{
+  local end=$((SECONDS + $1))
+  shift
+  until "$@"; do
+    ((SECONDS < end)) || return 1
+    sleep 0.05
+  done
+}}
+{script}
+printf '#!/bin/sh\necho 1.0.0\n\n200\n'
+"#
+        ),
+    );
+    let mut command = fixture.command(["update"]);
+    command
+        .env("SHDEPS_JOBS", "4")
+        .env("SHDEPS_TEST_DOWNLOADS", fixture.dir.join("downloads"))
+        .env("SHDEPS_TEST_BIN", fixture.dir.join("bin"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", fixture.dir.join("fakebin").display()),
+        );
+    (fixture, command)
+}
+
+/// Run `command` on a terminal, type `input`, and wait for a clean end.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_success_on_pty(command: Command, input: &[u8]) {
+    use std::io::Write as _;
+
+    let (mut shdeps, mut master) = spawn_on_pty(command);
+    master.write_all(input).unwrap();
+    let status = wait_for_child_exit_bounded(&mut shdeps, LIVENESS_TIMEOUT);
+    let stall = status
+        .is_none()
+        .then(|| describe_stall_self(shdeps.id(), &master));
+    if status.is_none() {
+        kill_process_group(shdeps.id());
+        let _ = shdeps.wait();
+    }
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(0),
+        "stall={}",
+        stall.as_deref().unwrap_or("n/a")
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_download_with_the_terminal_holds_up_no_other_work() {
+    // Whichever download gets the terminal is the slow one: it ends only when
+    // all others are installed.
+    let (fixture, command) = terminal_downloads(
+        "slow-download-terminal",
+        r#"others_installed() {
+  local other
+  for other in 0 1 2 3; do
+    [[ $other == "$tool" || -e $SHDEPS_TEST_BIN/tool$other ]] || return 1
+  done
+}
+chosen() {
+  [[ -e $dir/has-terminal ]] || in_foreground
+}
+wait_until 20 chosen || echo 'no download got the terminal' >>"$dir/problem"
+if in_foreground; then
+  touch "$dir/has-terminal"
+  wait_until 20 others_installed || echo "all waited for tool$tool" >>"$dir/problem"
+fi"#,
+    );
+    assert_success_on_pty(command, b"");
+
+    let problem = fs::read_to_string(fixture.dir.join("downloads/problem"));
+    assert!(problem.is_err(), "{problem:?}");
+    assert!(fixture.dir.join("downloads/has-terminal").exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_running_program_gets_the_terminal_when_it_is_free() {
+    // A program may look at who has the terminal before it asks. The downloads
+    // run at the same time, and each ends only when it has had its turn.
+    let (fixture, command) = terminal_downloads(
+        "terminal-turns",
+        r#"touch "$dir/runs$tool"
+all_run() {
+  [[ -e $dir/runs0 && -e $dir/runs1 && -e $dir/runs2 && -e $dir/runs3 ]]
+}
+wait_until 20 all_run
+wait_until 20 in_foreground || echo "no turn for tool$tool" >>"$dir/problem""#,
+    );
+    assert_success_on_pty(command, b"");
+
+    let problem = fs::read_to_string(fixture.dir.join("downloads/problem"));
+    assert!(problem.is_err(), "{problem:?}");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_program_that_was_stopped_while_it_waited_for_the_terminal_goes_on() {
+    // One download is stopped from outside while another has the terminal. As
+    // for a stop in the foreground, Shdeps stops too, and continues it later.
+    let (fixture, command) = terminal_downloads(
+        "terminal-stopped-waiter",
+        r#"chosen() {
+  [[ -e $dir/has-terminal ]] || in_foreground
+}
+stopped() {
+  [[ -s $dir/stopped ]] && process "$(<"$dir/stopped")" && [[ $state == T* ]]
+}
+wait_until 20 chosen || echo 'no download got the terminal' >>"$dir/problem"
+if in_foreground; then
+  touch "$dir/has-terminal"
+  wait_until 20 stopped || echo 'no download was stopped' >>"$dir/problem"
+  # Shdeps sees the stop while the terminal is taken.
+  sleep 0.5
+elif mkdir "$dir/stops" 2>/dev/null; then
+  echo "$$" >"$dir/stopped"
+  kill -STOP "$$"
+  touch "$dir/continued"
+fi"#,
+    );
+    let (mut shdeps, master) = spawn_on_pty(command);
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = shdeps.observed_status().unwrap() {
+            break Some(status);
+        }
+        if started.elapsed() > LIVENESS_TIMEOUT {
+            break None;
+        }
+        // Like `fg` in a shell. It does nothing while Shdeps runs.
+        // SAFETY: this signals only the unreaped child of this test.
+        unsafe { libc::kill(shdeps.id() as i32, libc::SIGCONT) };
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if status.is_none() {
+        let stall = describe_stall_self(shdeps.id(), &master);
+        kill_process_group(shdeps.id());
+        let _ = shdeps.wait();
+        panic!("the stopped download never went on: {stall}");
+    }
+    assert_eq!(status.unwrap().code(), Some(0));
+    let problem = fs::read_to_string(fixture.dir.join("downloads/problem"));
+    assert!(problem.is_err(), "{problem:?}");
+    assert!(fixture.dir.join("downloads/continued").exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn programs_that_ask_at_the_same_time_get_the_terminal_in_turn() {
+    // All four ask at once. Three of them do not have the terminal and are
+    // stopped by the system until it is their turn.
+    let (fixture, command) = terminal_downloads(
+        "terminal-questions",
+        r#"touch "$dir/asks$tool"
+all_ask() {
+  [[ -e $dir/asks0 && -e $dir/asks1 && -e $dir/asks2 && -e $dir/asks3 ]]
+}
+wait_until 20 all_ask
+printf 'question %s? ' "$tool" >/dev/tty
+IFS= read -r answer </dev/tty
+printf '%s' "$answer" >"$dir/answer$tool""#,
+    );
+    assert_success_on_pty(command, b"yes\nyes\nyes\nyes\n");
+
+    for tool in 0..4 {
+        let answer = fs::read_to_string(fixture.dir.join(format!("downloads/answer{tool}")));
+        assert_eq!(answer.unwrap(), "yes", "tool{tool}");
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn terminal_interrupt_of_owned_foreground_child_returns_130() {

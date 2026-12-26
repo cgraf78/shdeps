@@ -123,6 +123,9 @@ static TARGET_SIGCHLD: Mutex<Option<libc::sigaction>> = Mutex::new(None);
 static CLEANUP_DIAGNOSTICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 #[cfg(unix)]
 static TERMINAL_OWNER: Mutex<()> = Mutex::new(());
+/// Children that are stopped until they get the terminal. See [`Asking`].
+#[cfg(unix)]
+static TERMINAL_ASKING: AtomicUsize = AtomicUsize::new(0);
 static BOUNDARY_COUNTER: AtomicUsize = AtomicUsize::new(0);
 static BOUNDARY_PROCESS_NONCE: OnceLock<Option<String>> = OnceLock::new();
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1020,7 +1023,7 @@ fn output_with_attribution(
             stdin_writer.take();
         }
     }
-    child.acquire_foreground();
+    child.offer_foreground();
 
     let status = loop {
         if received_signal().is_some() {
@@ -1101,6 +1104,9 @@ fn output_with_attribution(
             }
         } else {
             let _ = child.exited()?;
+        }
+        if child.awaits_terminal() {
+            child.offer_foreground();
         }
         let _ = activity.recv_timeout(OUTPUT_POLL);
     };
@@ -1439,6 +1445,12 @@ pub(crate) struct OwnedChild {
     isolation: Isolation,
     #[cfg(unix)]
     foreground: Option<TerminalForeground>,
+    /// The terminal was with another child when this one was offered it.
+    #[cfg(unix)]
+    awaits_terminal: bool,
+    /// It has asked for the terminal meanwhile and is stopped until its turn.
+    #[cfg(unix)]
+    asking: Option<Asking>,
     #[cfg(unix)]
     boundary: Boundary,
     #[cfg(unix)]
@@ -1471,6 +1483,10 @@ impl OwnedChild {
             #[cfg(unix)]
             foreground: None,
             #[cfg(unix)]
+            awaits_terminal: false,
+            #[cfg(unix)]
+            asking: None,
+            #[cfg(unix)]
             boundary,
             #[cfg(unix)]
             next_observation: Instant::now()
@@ -1486,13 +1502,47 @@ impl OwnedChild {
 
     fn acquire_foreground(&mut self) {
         #[cfg(unix)]
-        if self.foreground.is_none() && matches!(self.isolation, Isolation::ExactChild) {
-            self.foreground = self
-                .child
-                .as_ref()
-                .map(Child::id)
-                .and_then(TerminalForeground::give_to);
+        self.take_foreground(TerminalForeground::give_to);
+    }
+
+    /// Like [`Self::acquire_foreground`], but never waits for another child to
+    /// give the terminal back. Only one child can have it, and most never ask
+    /// for anything there. A caller that waited would not notice that its own
+    /// child has finished, so one slow download would hold up all other work.
+    /// Call this again while [`Self::awaits_terminal`].
+    fn offer_foreground(&mut self) {
+        #[cfg(unix)]
+        {
+            let asks = self.asking.is_some();
+            self.take_foreground(|child| TerminalForeground::offer_to(child, asks));
         }
+    }
+
+    #[cfg(unix)]
+    fn take_foreground(&mut self, take: impl FnOnce(u32) -> TerminalLease) {
+        self.awaits_terminal = false;
+        if self.foreground.is_some() || !matches!(self.isolation, Isolation::ExactChild) {
+            return;
+        }
+        let Some(child) = self.child.as_ref().map(Child::id) else {
+            return;
+        };
+        match take(child) {
+            TerminalLease::Given(foreground) => self.foreground = Some(foreground),
+            TerminalLease::Unavailable => {}
+            TerminalLease::Busy => {
+                self.awaits_terminal = true;
+                return;
+            }
+        }
+        self.asking = None;
+    }
+
+    fn awaits_terminal(&self) -> bool {
+        #[cfg(unix)]
+        return self.awaits_terminal && !self.leader_exited;
+        #[cfg(not(unix))]
+        false
     }
 
     pub(crate) fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
@@ -1556,6 +1606,22 @@ impl OwnedChild {
         let termination = observe_exit(self.child.as_mut().expect("owned child available"))?;
         #[cfg(unix)]
         if let Some(ObservedTermination::Stopped(signal)) = termination {
+            let asks = matches!(signal, libc::SIGTTIN | libc::SIGTTOU);
+            // Another child has the terminal, so this one stays stopped, for
+            // whatever reason, until its turn. If it asked for the terminal,
+            // the handoff continues it. Any other stop is dealt with below
+            // once it has the terminal: consumed earlier, nobody would know
+            // that it needs to be continued.
+            if self.awaits_terminal {
+                if asks {
+                    self.asking.get_or_insert_with(Asking::new);
+                }
+                self.offer_foreground();
+                let continued = asks && self.foreground.is_some();
+                if self.awaits_terminal || continued || received_signal().is_some() {
+                    return Ok(false);
+                }
+            }
             consume_stopped(child_id)?;
             if matches!(self.isolation, Isolation::ExactChild) {
                 let boundary = &self.boundary;
@@ -1646,6 +1712,7 @@ impl OwnedChild {
                 foreground.restore_if_owned(&self.boundary)?;
             }
             self.leader_exited = true;
+            self.asking = None;
         }
         Ok(leader_exited)
     }
@@ -1969,6 +2036,38 @@ impl OwnedChild {
     }
 }
 
+/// Counts a child that is stopped until it gets the terminal. Children that do
+/// not ask for it leave it to those that do: there may always be another one
+/// that starts just when the terminal is free, and a question would wait until
+/// all other work is done.
+#[cfg(unix)]
+struct Asking;
+
+#[cfg(unix)]
+impl Asking {
+    fn new() -> Self {
+        TERMINAL_ASKING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Asking {
+    fn drop(&mut self) {
+        TERMINAL_ASKING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// What came of handing the terminal to a child.
+#[cfg(unix)]
+enum TerminalLease {
+    Given(TerminalForeground),
+    /// There is no terminal, or it is not Shdeps' to give.
+    Unavailable,
+    /// Another child has it.
+    Busy,
+}
+
 #[cfg(unix)]
 struct TerminalForeground {
     tty: std::fs::File,
@@ -1996,31 +2095,61 @@ impl TerminalForeground {
     // only when Shdeps currently owns the foreground. Commands without a TTY
     // need no handoff; callers that launched Shdeps in the background retain
     // their existing job-control policy.
-    fn give_to(child: u32) -> Option<Self> {
-        use std::os::fd::AsRawFd as _;
+    fn give_to(child: u32) -> TerminalLease {
+        let Some(tty) = Self::open_terminal() else {
+            return TerminalLease::Unavailable;
+        };
+        let owner = TERMINAL_OWNER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Self::hand_over(child, tty, owner)
+    }
+
+    /// Like [`Self::give_to`], but reports a terminal that another child has,
+    /// or that others ask for while this one does not, instead of waiting.
+    fn offer_to(child: u32, asks: bool) -> TerminalLease {
+        if !asks && TERMINAL_ASKING.load(Ordering::Acquire) > 0 {
+            return TerminalLease::Busy;
+        }
+        let owner = match TERMINAL_OWNER.try_lock() {
+            Ok(owner) => owner,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return TerminalLease::Busy,
+        };
+        let Some(tty) = Self::open_terminal() else {
+            return TerminalLease::Unavailable;
+        };
+        Self::hand_over(child, tty, owner)
+    }
+
+    fn open_terminal() -> Option<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt as _;
 
-        let child_group = i32::try_from(child).ok()?;
-        let tty = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOCTTY)
             .open("/dev/tty")
-            .ok()?;
-        let owner = TERMINAL_OWNER
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .ok()
+    }
+
+    fn hand_over(child: u32, tty: std::fs::File, owner: MutexGuard<'static, ()>) -> TerminalLease {
+        use std::os::fd::AsRawFd as _;
+
+        let Ok(child_group) = i32::try_from(child) else {
+            return TerminalLease::Unavailable;
+        };
         if received_signal().is_some() {
-            return None;
+            return TerminalLease::Unavailable;
         }
         // SAFETY: tcgetpgrp only inspects this valid terminal descriptor.
         let previous_group = unsafe { libc::tcgetpgrp(tty.as_raw_fd()) };
         // SAFETY: getpgrp has no arguments or pointer preconditions.
         if previous_group <= 0 || previous_group != unsafe { libc::getpgrp() } {
-            return None;
+            return TerminalLease::Unavailable;
         }
         if set_terminal_group(tty.as_raw_fd(), child_group).is_err() {
-            return None;
+            return TerminalLease::Unavailable;
         }
         // A child can reach `/dev/tty` after setpgid but before this handoff.
         // Resume only an observed terminal-I/O stop; an unconditional SIGCONT
@@ -2033,7 +2162,7 @@ impl TerminalForeground {
             let _ = consume_stopped(child);
             let _ = signal_group(child, libc::SIGCONT);
         }
-        Some(Self {
+        TerminalLease::Given(Self {
             tty,
             previous_group,
             child_group,
@@ -6882,9 +7011,8 @@ mod tests {
     // a hang, so it only needs to outlast a loaded host starting the fixture
     // (often a python3 helper), not to assert speed. It stays below the 30s
     // `run_signal_boundary_subprocess` ceiling, so tests running inside that
-    // subprocess still report which fixture stalled. Only the Linux/Android
-    // fixture tests use it.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // subprocess still report which fixture stalled.
+    #[cfg(unix)]
     const FIXTURE_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
     // Upper bound for a cleanup call that runs outside the signal-boundary
@@ -8231,6 +8359,64 @@ sys.exit(0)
             error.to_string(),
             "owned subprocess registry deadline expired"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_asks_for_the_terminal_goes_before_those_that_do_not() {
+        const CHILD_ENV: &str = "SHDEPS_TEST_TERMINAL_ASKING_CHILD";
+        const TEST_NAME: &str =
+            "cancellation::tests::a_child_that_asks_for_the_terminal_goes_before_those_that_do_not";
+        // The test sees every child of its process that asks.
+        if std::env::var_os(CHILD_ENV).is_none() {
+            crate::test_support::run_signal_boundary_subprocess(TEST_NAME, CHILD_ENV);
+            return;
+        }
+
+        // Another child has the terminal, so nothing here touches a real one.
+        let terminal = super::TERMINAL_OWNER.lock().unwrap();
+        let start = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]).stdin(Stdio::null());
+            let marker = super::isolate(&mut command, super::Isolation::ExactChild);
+            let mut child = super::OwnedChild::new_with_deferred_foreground(
+                command.spawn().unwrap(),
+                super::Isolation::ExactChild,
+                marker,
+            );
+            child.offer_foreground();
+            assert!(child.awaits_terminal());
+            child
+        };
+        let deadline = Instant::now() + FIXTURE_READY_TIMEOUT;
+        let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(super::POLL);
+            }
+        };
+        let mut asks = start("kill -s TTIN $$; exit 0");
+        let mut quiet = start("exec sleep 300");
+        wait("the child that asks", &mut || {
+            assert!(!asks.exited().unwrap());
+            asks.asking.is_some()
+        });
+
+        // The terminal is free, but not for a child that does not ask.
+        drop(terminal);
+        quiet.offer_foreground();
+        assert!(quiet.awaits_terminal());
+
+        // Once the child that asked is gone, nothing holds the others back.
+        assert!(super::signal_group(asks.child.as_ref().unwrap().id(), libc::SIGKILL).is_ok());
+        wait("the end of the child that asked", &mut || {
+            asks.exited().unwrap()
+        });
+        assert_eq!(super::TERMINAL_ASKING.load(super::Ordering::Acquire), 0);
+        assert!(super::signal_group(quiet.child.as_ref().unwrap().id(), libc::SIGKILL).is_ok());
+        wait("the end of the other child", &mut || {
+            quiet.exited().unwrap()
+        });
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
