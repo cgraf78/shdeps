@@ -17,6 +17,8 @@ use crate::cancellation;
 use crate::config::Entry;
 use crate::extras;
 use crate::hooks::MutationIntent;
+#[cfg(unix)]
+use crate::kept_commands;
 use crate::manifest::{self, ManifestEntry};
 use crate::method;
 use crate::process::Runner;
@@ -549,7 +551,7 @@ fn install_existing(
     }
 
     let head_before = git_head(context.runner, install_dir);
-    let refreshed = refresh(context.runner, install_dir, configured_url);
+    let refreshed = refresh(entry, context, install_dir, configured_url);
     cancellation::check()?;
     if let Err(failure) = refreshed {
         // An existing clone that cannot be refreshed is a warning, not an
@@ -972,7 +974,7 @@ fn permwalk_stamp_parse(text: &str) -> Option<PermwalkFingerprint> {
 /// back to `packed-refs`. Any failure returns None and the caller walks;
 /// correctness never depends on this succeeding.
 #[cfg(unix)]
-fn git_head_direct(install_dir: &Path) -> Option<String> {
+pub(crate) fn git_head_direct(install_dir: &Path) -> Option<String> {
     let git_dir = git_dir_for(install_dir)?;
     let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
@@ -1215,16 +1217,22 @@ const ALTERNATE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// all the old code kept, so a fetch that never reached the network was
 /// reported as "no fast-forward". Split, each half reports its own cause.
 fn refresh(
-    runner: &impl Runner,
+    entry: &Entry,
+    context: &Context<'_, impl Runner>,
     dir: &Path,
     configured_url: &str,
 ) -> std::result::Result<(), stale_remote::Failure> {
+    let runner = context.runner;
     fetch(runner, dir, configured_url)?;
+    #[cfg(unix)]
+    let kept = kept_commands::keep(runner, &context.roots.state_dir, &entry.name, dir);
     let merge = git_output(
         runner,
         dir,
         &["merge", "--ff-only", "--quiet", "@{upstream}"],
     );
+    #[cfg(unix)]
+    drop(kept);
     if merge.as_ref().is_some_and(|output| output.success) {
         return Ok(());
     }
@@ -4037,6 +4045,97 @@ mod tests {
         ] {
             assert!(!received_from_upstream(action), "{action}");
         }
+    }
+
+    /// Real Git that calls `before_merge` first.
+    #[cfg(unix)]
+    struct WatchedMerge<F: Fn()>(F);
+
+    #[cfg(unix)]
+    impl<F: Fn()> Runner for WatchedMerge<F> {
+        fn exists(&self, command: &str) -> bool {
+            HermeticGit.exists(command)
+        }
+
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            timeout: Option<Duration>,
+        ) -> io::Result<Output> {
+            if args.contains(&"merge") {
+                (self.0)();
+            }
+            HermeticGit.run(program, args, timeout)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_commands_lead_to_the_old_version_during_the_merge() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fixture = Fixture::new("real-kept-commands");
+        let checkout = RealCheckout::new(&fixture, "tool");
+        let publish = |change: &dyn Fn(&Path)| {
+            fs::create_dir_all(checkout.seed.join("bin")).unwrap();
+            change(&checkout.seed.join("bin"));
+            fixture_git(&checkout.seed, &["add", "-A"]);
+            checkout.publish("same\n", &["--allow-empty"]);
+        };
+        let write = |file: &Path, content: &str| {
+            fs::write(file, content).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let update = |runner: &dyn Fn()| {
+            let runner = WatchedMerge(runner);
+            let context = fixture.context(&runner, "apt");
+            let options = Options {
+                force: true,
+                ..Fixture::options()
+            };
+            install_existing(
+                &fixture.entry("tool"),
+                &context,
+                options,
+                &checkout.install_dir,
+                &checkout.url(),
+                &mut crate::hooks::MutationIntent::new(&fixture.roots.state_dir, "tool"),
+            )
+            .unwrap()
+        };
+        let bin = &fixture.roots.bin_dir;
+        publish(&|dir| {
+            write(&dir.join("tool"), "one\n");
+            write(&dir.join("gone"), "one\n");
+        });
+        assert!(update(&|| {}).changed);
+        assert_eq!(fs::read_to_string(bin.join("tool")).unwrap(), "one\n");
+
+        publish(&|dir| {
+            write(&dir.join("tool"), "two\n");
+            write(&dir.join("new"), "two\n");
+            fs::remove_file(dir.join("gone")).unwrap();
+        });
+        let previous = checkout.install_dir.join(".git/shdeps-previous/bin");
+        let item = update(&|| {
+            for name in ["tool", "gone"] {
+                assert_eq!(fs::read_link(bin.join(name)).unwrap(), previous.join(name));
+            }
+        });
+
+        assert!(item.changed, "{item:?}");
+        assert_eq!(fs::read_to_string(previous.join("tool")).unwrap(), "one\n");
+        for name in ["tool", "new"] {
+            assert_eq!(fs::read_to_string(bin.join(name)).unwrap(), "two\n");
+            let live = checkout.install_dir.join("bin").join(name);
+            assert_eq!(fs::read_link(bin.join(name)).unwrap(), live);
+        }
+        assert!(fs::symlink_metadata(bin.join("gone")).is_err());
+        assert_eq!(
+            fixture_git(&checkout.install_dir, &["status", "--porcelain"]),
+            ""
+        );
     }
 
     #[test]

@@ -857,6 +857,13 @@ Behavior:
   MAY retry the other transport of the configured GitHub URL; origin MUST only
   move to a URL whose fetch just succeeded and MUST otherwise be restored.
   Explicit SSH or non-GitHub overrides MUST NOT be rewritten.
+- While that merge runs, the public command links of the clone SHOULD lead to a
+  complete copy of the old version, so that a command that starts is neither
+  missing nor busy. The links MUST lead to the clone again afterwards, also when
+  the merge fails, and at the latest after the next update when this one was
+  killed. Links and files of others MUST stay, and the merge itself MUST NOT be
+  affected. The copy MUST pass the metadata checks of adoption, and MUST NOT be
+  made when it could fill the disk.
 - An unrecorded existing managed root MUST be inspected and independently
   verified before transition preparation, candidate Git execution, permission
   changes, link publication, stamps, or manifest writes. Verification MUST use

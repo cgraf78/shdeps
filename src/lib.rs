@@ -39,6 +39,8 @@ pub mod hooks;
 pub mod http;
 pub mod install_metadata;
 pub mod jobs;
+#[cfg(unix)]
+mod kept_commands;
 mod launch_probe;
 pub mod link_state;
 pub mod manifest;
