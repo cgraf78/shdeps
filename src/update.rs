@@ -359,6 +359,12 @@ pub trait Progress {
     /// Reports the final item status for one dependency.
     fn item(&mut self, group: &'static str, item: &Item) -> Result<()>;
 
+    /// Reports that nothing has finished for a while and which dependency has
+    /// been running for the longest time. `phase` is the state of its group.
+    fn waiting(&mut self, _phase: Phase<'_>, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Gives renderers a chance to yield the terminal before a child process
     /// may ask the user for input through `/dev/tty`.
     fn pause_for_prompt(&mut self, _detail: &str) -> Result<()> {
@@ -1290,6 +1296,15 @@ where
                             finish_group(&mut summary, group, started);
                         }
                     }
+                }
+                jobs::ItemProgressEvent::Waiting(index) => {
+                    let entry = &builtin_entries[index];
+                    let group = group_for_method(&entry.method);
+                    let done = group_done.get(group).copied().unwrap_or(0);
+                    progress.waiting(
+                        phase_for_group(group, done, group_totals[group]),
+                        &entry.name,
+                    )?;
                 }
             }
             Ok(())

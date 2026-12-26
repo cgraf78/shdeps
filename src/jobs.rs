@@ -261,10 +261,23 @@ where
 /// Progress event for `parallel_map_with_item_progress`.
 pub(crate) enum ItemProgressEvent<'a, R> {
     Started(usize),
-    Completed { index: usize, result: &'a R },
+    Completed {
+        index: usize,
+        result: &'a R,
+    },
+    /// Nothing has completed for [`WAIT_NOTICE`]; this item has been running
+    /// for the longest time.
+    Waiting(usize),
 }
 
-/// Runs work in parallel and reports each started and completed item.
+/// How long nothing may complete before the caller hears which item it waits
+/// for. Ordinary downloads and Git operations are over well before.
+const WAIT_NOTICE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs work in parallel and reports each started and completed item, and once
+/// per completion at most the item that everything waits for.
+///
+/// Sequential runs do the work on the caller thread, so they report no waits.
 ///
 /// Events follow worker activity rather than input order, but callbacks are
 /// serialized on the caller thread and final results retain input order. After
@@ -273,6 +286,22 @@ pub(crate) enum ItemProgressEvent<'a, R> {
 pub(crate) fn parallel_map_with_item_progress<T, R, F, P>(
     items: &[T],
     jobs: usize,
+    f: F,
+    progress: P,
+) -> crate::Result<Vec<R>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+    P: FnMut(ItemProgressEvent<'_, R>) -> crate::Result<()>,
+{
+    map_with_wait_notice(items, jobs, WAIT_NOTICE, f, progress)
+}
+
+fn map_with_wait_notice<T, R, F, P>(
+    items: &[T],
+    jobs: usize,
+    notice: std::time::Duration,
     f: F,
     mut progress: P,
 ) -> crate::Result<Vec<R>>
@@ -348,14 +377,27 @@ where
         drop(completed_tx);
 
         let mut completed = 0usize;
+        // In the order they started, so the first one has run the longest.
+        let mut running = Vec::with_capacity(worker_count);
+        let mut noticed = false;
         while completed < len {
-            match completed_rx.recv() {
+            let event = if noticed || running.is_empty() {
+                completed_rx
+                    .recv()
+                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            } else {
+                completed_rx.recv_timeout(notice)
+            };
+            match event {
                 Ok(WorkerEvent::Started(index)) => {
+                    running.push(index);
                     if callback_error.is_none() {
                         callback_error = progress(ItemProgressEvent::Started(index)).err();
                     }
                 }
                 Ok(WorkerEvent::Completed(index, result)) => {
+                    running.retain(|&other| other != index);
+                    noticed = false;
                     if callback_error.is_none() {
                         callback_error = progress(ItemProgressEvent::Completed {
                             index,
@@ -366,7 +408,13 @@ where
                     slots[index] = Some(result);
                     completed += 1;
                 }
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    noticed = true;
+                    if callback_error.is_none() {
+                        callback_error = progress(ItemProgressEvent::Waiting(running[0])).err();
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     });
@@ -555,5 +603,69 @@ mod tests {
             count < 50,
             "expected at most a handful of in-flight items past the panic, got {count}"
         );
+    }
+
+    #[test]
+    fn a_long_wait_names_the_item_that_has_run_the_longest() {
+        use super::ItemProgressEvent;
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+
+        // Each item runs until it is released, so there is a wait before each
+        // completion however fast or slow the machine is.
+        let (release, gates): (Vec<_>, Vec<_>) = (0..3)
+            .map(|_| mpsc::channel::<()>())
+            .map(|(release, gate)| (release, Mutex::new(gate)))
+            .unzip();
+        let mut started = Vec::new();
+        let mut waits = Vec::new();
+        super::map_with_wait_notice(
+            &gates,
+            3,
+            Duration::from_millis(5),
+            |gate| {
+                gate.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("a wait must be reported before each completion");
+            },
+            |event| {
+                match event {
+                    ItemProgressEvent::Started(index) => started.push(index),
+                    ItemProgressEvent::Completed { .. } => {}
+                    ItemProgressEvent::Waiting(index) => {
+                        waits.push(index);
+                        release[index].send(()).unwrap();
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(waits, started);
+    }
+
+    #[test]
+    fn a_long_wait_is_reported_once_until_something_completes() {
+        use std::time::Duration;
+
+        let mut waits = 0;
+        let mut completed = 0;
+        super::map_with_wait_notice(
+            &[(); 2],
+            2,
+            Duration::from_millis(1),
+            |()| std::thread::sleep(Duration::from_millis(100)),
+            |event| {
+                match event {
+                    super::ItemProgressEvent::Waiting(_) => waits += 1,
+                    super::ItemProgressEvent::Completed { .. } => completed += 1,
+                    super::ItemProgressEvent::Started(_) => {}
+                }
+                assert!(waits <= completed + 1, "{waits} reports, {completed} done");
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 }

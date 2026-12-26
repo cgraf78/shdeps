@@ -1321,6 +1321,18 @@ where
         }))
     }
 
+    fn waiting(&mut self, phase: update::Phase<'_>, name: &str) -> Result<()> {
+        self.event(json!({
+            "event": "waiting",
+            "group": phase.group,
+            "phase": phase.key,
+            "label": phase.label,
+            "name": name,
+            "done": phase.done,
+            "total": phase.total,
+        }))
+    }
+
     fn pause_for_prompt(&mut self, detail: &str) -> Result<()> {
         crate::cancellation::check()?;
         let spawn_guard = self
@@ -4186,6 +4198,29 @@ mod tests {
         assert_eq!(
             String::from_utf8(prompt_out).unwrap(),
             "  running  waiting for sudo authentication\n"
+        );
+    }
+
+    #[test]
+    fn jsonl_progress_names_what_an_update_waits_for() {
+        let mut stdout = Vec::new();
+        crate::update::Progress::waiting(
+            &mut super::JsonlProgress::new(&mut stdout),
+            crate::update::running_phase(crate::update::PHASE_GITHUB_REPOS, 3, 6),
+            "tool",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stdout).unwrap(),
+            serde_json::json!({
+                "event": "waiting",
+                "group": "github-repos",
+                "phase": "github-repos",
+                "label": "GitHub",
+                "name": "tool",
+                "done": 3,
+                "total": 6,
+            })
         );
     }
 

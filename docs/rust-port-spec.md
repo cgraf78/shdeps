@@ -1436,6 +1436,13 @@ wait. Consumers MUST probe `prompt-fifo-reader-before-event-v1` before relying
 on this ordering because older wrapper-ABI-1 binaries may emit the event before
 opening their reader.
 
+With `SHDEPS_PROGRESS=jsonl`, an update that installs dependencies in parallel
+and has finished none of them for ten seconds MUST emit one `waiting` event
+before the next one finishes. Other stages emit none. In the event,
+`name` is the dependency that has been running for the longest time, and
+`group`, `phase`, `label`, `done`, and `total` describe its group as in a
+`phase` event. Consumers MUST ignore events they do not know.
+
 Source mode default config dir:
 
 - When sourced directly as a library, config defaults to `./shdeps` unless env
