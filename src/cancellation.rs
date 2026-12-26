@@ -7011,9 +7011,8 @@ mod tests {
     // a hang, so it only needs to outlast a loaded host starting the fixture
     // (often a python3 helper), not to assert speed. It stays below the 30s
     // `run_signal_boundary_subprocess` ceiling, so tests running inside that
-    // subprocess still report which fixture stalled. Only the Linux/Android
-    // fixture tests use it.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // subprocess still report which fixture stalled.
+    #[cfg(unix)]
     const FIXTURE_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
     // Upper bound for a cleanup call that runs outside the signal-boundary
@@ -8389,17 +8388,19 @@ sys.exit(0)
             assert!(child.awaits_terminal());
             child
         };
+        let deadline = Instant::now() + FIXTURE_READY_TIMEOUT;
+        let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(super::POLL);
+            }
+        };
         let mut asks = start("kill -s TTIN $$; exit 0");
         let mut quiet = start("exec sleep 300");
-        let started = Instant::now();
-        while asks.asking.is_none() {
+        wait("the child that asks", &mut || {
             assert!(!asks.exited().unwrap());
-            assert!(
-                started.elapsed() < FIXTURE_READY_TIMEOUT,
-                "the child that asks was never seen"
-            );
-            std::thread::sleep(super::POLL);
-        }
+            asks.asking.is_some()
+        });
 
         // The terminal is free, but not for a child that does not ask.
         drop(terminal);
@@ -8408,14 +8409,14 @@ sys.exit(0)
 
         // Once the child that asked is gone, nothing holds the others back.
         assert!(super::signal_group(asks.child.as_ref().unwrap().id(), libc::SIGKILL).is_ok());
-        while !asks.exited().unwrap() {
-            std::thread::sleep(super::POLL);
-        }
+        wait("the end of the child that asked", &mut || {
+            asks.exited().unwrap()
+        });
         assert_eq!(super::TERMINAL_ASKING.load(super::Ordering::Acquire), 0);
         assert!(super::signal_group(quiet.child.as_ref().unwrap().id(), libc::SIGKILL).is_ok());
-        while !quiet.exited().unwrap() {
-            std::thread::sleep(super::POLL);
-        }
+        wait("the end of the other child", &mut || {
+            quiet.exited().unwrap()
+        });
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
