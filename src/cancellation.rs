@@ -3465,6 +3465,18 @@ impl Boundary {
                         linux_supervisor_children,
                         linux_process_info_checked,
                     )?;
+                    // A command that another thread is just starting is in
+                    // this list before its leader is registered. It looks
+                    // like an escape of this boundary then, which would take
+                    // its exit status or even signal it.
+                    if merged.len() > processes.len() {
+                        wait_for_spawn_registrations(deadline).ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "subprocess registration deadline expired",
+                            )
+                        })?;
+                    }
                     return self
                         .observe_processes_with_unmarked_adoptees(&merged, deadline, true)
                         .and_then(|empty| self.verify_empty_observation(empty, deadline));
@@ -5147,6 +5159,8 @@ fn linux_owned_process_snapshot(
 ) -> std::io::Result<Vec<ProcessInfo>> {
     match linux_task_children_interface_at(std::path::Path::new("/proc"), std::process::id())? {
         LinuxTaskChildrenInterface::Available => {}
+        #[cfg(test)]
+        LinuxTaskChildrenInterface::Unavailable if tests::imitates_child_lists() => {}
         LinuxTaskChildrenInterface::Unavailable => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -5349,10 +5363,18 @@ fn registered_linux_process_snapshot(
     // starting later are absent from this already-complete snapshot and do not
     // serialize behind it.
     let processes = fresh_linux_process_snapshot(requested_at, deadline)?;
+    wait_for_spawn_registrations(deadline)?;
+    Some(processes)
+}
+
+/// Waits until every command that a process view taken before this call can
+/// show is registered; `None` when the deadline comes first. Only then can the
+/// view's unregistered children be told from descendants that escaped.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn wait_for_spawn_registrations(deadline: Instant) -> Option<()> {
     SPAWN_REGISTRATIONS
         .get_or_init(SpawnRegistrationRegistry::default)
-        .wait_for_snapshot_registrations(deadline)?;
-    Some(processes)
+        .wait_for_snapshot_registrations(deadline)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
@@ -5366,6 +5388,10 @@ fn fresh_process_snapshot(
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn linux_process_children(pid: u32, deadline: Instant) -> std::io::Result<Option<Vec<u32>>> {
+    #[cfg(test)]
+    if let Some(children) = tests::imitated_children(pid) {
+        return Ok(Some(children));
+    }
     linux_process_children_at(std::path::Path::new("/proc"), pid, deadline)
 }
 
@@ -6689,6 +6715,10 @@ fn descendant_adoption_enabled() -> std::io::Result<bool> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn linux_supervisor_children(deadline: Instant) -> std::io::Result<Option<Vec<u32>>> {
+    #[cfg(test)]
+    if let Some(children) = tests::imitated_children(std::process::id()) {
+        return Ok(Some(children));
+    }
     let main_children = format!("/proc/{0}/task/{0}/children", std::process::id());
     if let Err(error) = std::fs::metadata(&main_children) {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -8417,6 +8447,195 @@ sys.exit(0)
         wait("the end of the other child", &mut || {
             quiet.exited().unwrap()
         });
+    }
+
+    // Kernels without CONFIG_PROC_CHILDREN have no child lists, and a test of
+    // the code that uses them would prove nothing there. A test that sets this,
+    // in a process of its own, gets them from the process table.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    static IMITATE_CHILD_LISTS: super::AtomicBool = super::AtomicBool::new(false);
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn imitates_child_lists() -> bool {
+        IMITATE_CHILD_LISTS.load(super::Ordering::Acquire)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn imitated_children(parent: u32) -> Option<Vec<u32>> {
+        imitates_child_lists().then(|| {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+                .filter(|&pid| {
+                    super::linux_process_info_checked(pid)
+                        .is_ok_and(|process| process.is_some_and(|process| process.ppid == parent))
+                })
+                .collect()
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn wait_for_exit(child: &mut super::OwnedChild) {
+        let deadline = Instant::now() + FIXTURE_READY_TIMEOUT;
+        while super::observe_exit(child.child.as_mut().unwrap())
+            .unwrap()
+            .is_none()
+        {
+            assert!(Instant::now() < deadline, "fixture did not exit");
+            std::thread::sleep(super::POLL);
+        }
+    }
+
+    /// Runs `script` in one thread and lets `finish` deal with it while another
+    /// thread is just starting a second command: its child has a session of its
+    /// own, but has not run its program, and nobody has registered it. The
+    /// second command must then run to its own end.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn assert_starting_command_is_left_alone(
+        test_name: &str,
+        script: &'static str,
+        finish: impl FnOnce(&mut super::OwnedChild) + Send + 'static,
+    ) {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt as _;
+
+        const CHILD_ENV: &str = "SHDEPS_TEST_STARTING_COMMAND_CHILD";
+        // Only the sole registered command claims an unknown child.
+        if std::env::var_os(CHILD_ENV).is_none() {
+            crate::test_support::run_signal_boundary_subprocess(test_name, CHILD_ENV);
+            return;
+        }
+        // A child that has not run its program yet has the environment of this
+        // process. With the mark of the process that supervises this test in
+        // it, the child would count as that one's.
+        if std::env::var_os(super::BOUNDARY_ENV).is_some() {
+            let error = Command::new(std::env::current_exe().unwrap())
+                .args(std::env::args_os().skip(1))
+                .env_remove(super::BOUNDARY_ENV)
+                .exec();
+            panic!("could not start again without the mark: {error}");
+        }
+        super::adopt_descendants().unwrap();
+        let available = super::linux_supervisor_children(Instant::now() + FIXTURE_READY_TIMEOUT)
+            .unwrap()
+            .is_some();
+        IMITATE_CHILD_LISTS.store(!available, super::Ordering::Release);
+
+        let (mut starting, child_starting) = UnixStream::pair().unwrap();
+        let (mut gate, child_gate) = UnixStream::pair().unwrap();
+        let (ready, first_ready) = std::sync::mpsc::channel();
+        let first = std::thread::spawn(move || {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]).stdin(Stdio::null());
+            let mut first =
+                super::spawn_owned(&mut command, super::Isolation::DetachedSession, true).unwrap();
+            if script == "exit 0" {
+                wait_for_exit(&mut first);
+            }
+            ready.send(()).unwrap();
+
+            starting.read_exact(&mut [0]).unwrap();
+            let open = std::thread::spawn(move || {
+                // Long enough for the first command to look at the second. It
+                // may wait for the registration, so nothing tells when it has.
+                std::thread::sleep(Duration::from_millis(300));
+                gate.write_all(&[1]).unwrap();
+                gate
+            });
+            finish(&mut first);
+            let leader = first.boundary.leader;
+            let claimed = first.boundary.members.keys().copied();
+            let claimed = claimed.filter(|&pid| pid != leader).collect::<Vec<_>>();
+            drop(first);
+            // The second command reads this only now, so it was still running
+            // for everything above.
+            let mut gate = open.join().unwrap();
+            let _ = gate.write_all(b"\n");
+            claimed
+        });
+        first_ready.recv().unwrap();
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "read -r line; exit 7"])
+            .stdin(std::os::fd::OwnedFd::from(child_gate.try_clone().unwrap()));
+        let (ready, go) = (child_starting.as_raw_fd(), child_gate.as_raw_fd());
+        let mut second = super::spawn_owned_configured(
+            &mut command,
+            super::Isolation::DetachedSession,
+            true,
+            true,
+            move |command| {
+                // SAFETY: the callback only writes to and reads from
+                // descriptors that this test keeps open.
+                unsafe {
+                    command.pre_exec(move || {
+                        let mut byte = 1_u8;
+                        if libc::write(ready, (&raw const byte).cast(), 1) != 1
+                            || libc::read(go, (&raw mut byte).cast(), 1) != 1
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let claimed = first.join().unwrap();
+
+        // Nobody has stopped the second command or taken its exit status.
+        wait_for_exit(&mut second);
+        let ended = second.exited();
+        assert!(matches!(ended, Ok(true)), "{ended:?}, claimed {claimed:?}");
+        assert_eq!(
+            second.wait().unwrap().code(),
+            Some(7),
+            "claimed {claimed:?}"
+        );
+        assert_eq!(claimed, Vec::<u32>::new());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_command_that_ends_leaves_one_that_is_just_starting_alone() {
+        assert_starting_command_is_left_alone(
+            "cancellation::tests::a_command_that_ends_leaves_one_that_is_just_starting_alone",
+            "exit 0",
+            |first| {
+                assert!(first.exited().unwrap());
+                assert!(first.wait().unwrap().success());
+            },
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn stopping_what_an_ended_command_left_spares_one_that_is_just_starting() {
+        // As for a command whose output stays open until its time is up.
+        assert_starting_command_is_left_alone(
+            "cancellation::tests::stopping_what_an_ended_command_left_spares_one_that_is_just_starting",
+            "exit 0",
+            |first| {
+                assert!(first.exited().unwrap());
+                first.stop(libc::SIGTERM).unwrap();
+            },
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn stopping_a_running_command_spares_one_that_is_just_starting() {
+        assert_starting_command_is_left_alone(
+            "cancellation::tests::stopping_a_running_command_spares_one_that_is_just_starting",
+            "exec sleep 300",
+            |first| {
+                first.stop(libc::SIGTERM).unwrap();
+            },
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
