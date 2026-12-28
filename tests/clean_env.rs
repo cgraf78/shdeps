@@ -90,3 +90,23 @@ fn assert_clean(seen: &str) {
 fn cargo_run_keeps_the_settings_of_its_caller() {
     assert!(seen_by("shdeps").contains(&format!("GH_TOKEN={PLANTED}")));
 }
+
+/// Outside of Linux nothing can promise this. For root nothing changes, and
+/// without a `setpriv` that works the tests start all the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_test_of_an_ordinary_user_cannot_gain_privileges() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let works = Command::new("setpriv")
+        .args(["--no-new-privs", "env"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let root = std::fs::metadata("/proc/self").unwrap().uid() == 0;
+    if works && !root && status.contains("NoNewPrivs:") {
+        assert!(status.contains("NoNewPrivs:\t1\n"), "sudo works in a test");
+    }
+}

@@ -6,6 +6,7 @@ set -u
 REPO_ROOT=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)
 report=$(mktemp) || exit 1
 fixture=""
+started=""
 caller_config=""
 colon_tmp=""
 decoy=""
@@ -13,6 +14,7 @@ decoy=""
 cleanup() {
   rm -f "$report"
   [[ -z "$fixture" ]] || rm -rf "$fixture"
+  [[ -z "$started" ]] || rm -rf "$started"
   [[ -z "$caller_config" ]] || rm -f "$caller_config"
   [[ -z "$colon_tmp" ]] || rm -rf "$colon_tmp"
   [[ -z "$decoy" ]] || rm -rf "$decoy"
@@ -197,6 +199,38 @@ for path in "$REPO_ROOT"/tests/shell/*-test \
 done
 echo "PASS: every suite starts with the listed variables only"
 
+assert_start() {
+  if [[ "$2" != "$3" ]]; then
+    echo "FAIL: $1 (expected '$2', got '$3')" >&2
+    exit 1
+  fi
+  echo "PASS: $1"
+}
+# A suite of an ordinary user cannot become root, nothing changes for root, and
+# every suite starts. Stand-ins for the user and for setpriv show it on every
+# system, whoever runs this test.
+started=$(mktemp -d) || exit 1
+sed 's/EUID/PROBE_UID/' "$REPO_ROOT/tests/shell/clean-env.sh" >"$started/clean-env.sh"
+printf '. "%s" || exit 1\necho started\n' "$started/clean-env.sh" >"$started/suite"
+start_as() { PROBE_UID=$1 PATH=$started:$PATH "$BASH" "$started/suite" 2>&1; }
+# shellcheck disable=SC2016 # for the stand-in
+printf '#!/bin/sh\necho "setpriv $1" >&2\nshift\nexec "$@"\n' >"$started/setpriv"
+chmod +x "$started/setpriv"
+assert_start "a user's suite starts without new privileges" $'setpriv --no-new-privs\nstarted' \
+  "$(start_as 1000)"
+assert_start "a suite that root starts is left alone" started \
+  "$(start_as 0)"
+printf '#!/bin/sh\nexit 1\n' >"$started/setpriv"
+assert_start "a suite starts where setpriv is refused" started \
+  "$(start_as 1000)"
+if ((EUID == 0)); then
+  : # Nothing changes for root.
+elif setpriv --no-new-privs env >/dev/null 2>&1 && grep -q '^NoNewPrivs:' "/proc/$$/status"; then
+  assert_start "this suite cannot gain privileges" 1 \
+    "$(awk '$1 == "NoNewPrivs:" { print $2 }' "/proc/$$/status")"
+else
+  echo "  SKIP: no setpriv that works here, so a suite could become root"
+fi
 for path in "$REPO_ROOT"/tests/shell/*-test; do
   suite=${path##*/}
   case "$suite" in
