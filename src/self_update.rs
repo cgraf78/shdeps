@@ -16,7 +16,7 @@ use crate::cancellation;
 use crate::github::{self, Release};
 use crate::http::Client;
 use crate::install_metadata::{self, Metadata, Method, Read};
-pub use crate::launch_probe::Obstacle;
+pub use crate::launch_probe::{Approval, Obstacle, Record};
 use crate::process::Runner;
 use crate::release_artifact::{self, Pair};
 use crate::release_stage;
@@ -499,11 +499,13 @@ fn link_checkout_binary(dir: &Path, target: &str) -> Result<()> {
 
 /// Runs the release-archive portion of `shdeps self-update`.
 ///
-/// `obstacles` names the record that keeps unattended runs from downloading and
-/// starting a release again soon after it did not start on this system.
+/// `record` keeps unattended runs from downloading and starting a release again
+/// while it does not start on this system. Without `now`, the time of the run,
+/// this one tries whatever is recorded and records nothing itself.
 pub fn release_archive(
     dir: &Path,
-    obstacles: Option<(&Path, u64)>,
+    record: &Record,
+    now: Option<u64>,
     metadata: &Metadata,
     env: &impl Env,
     runner: &impl Runner,
@@ -582,6 +584,9 @@ pub fn release_archive(
                 repairing_current = repair_missing.map(str::to_owned);
                 (release, pair)
             } else {
+                if !client.is_local() {
+                    record.forget();
+                }
                 return Ok(ReleaseArchiveSummary {
                     dir: dir.to_path_buf(),
                     outcome: ReleaseArchiveOutcome::NoUpdate { current, candidate },
@@ -611,9 +616,7 @@ pub fn release_archive(
     // Without an executable to keep, one that does not start is no loss.
     let replaces_working = crate::process::executable_path(&dir.join("shdeps"));
     if replaces_working {
-        if let Some(obstacle) = obstacles.and_then(|(record, now)| {
-            crate::launch_probe::recent(record, &release.tag, now, runner)
-        }) {
+        if let Some(obstacle) = now.and_then(|now| record.recent(&release.tag, now, runner)) {
             return Ok(ReleaseArchiveSummary {
                 dir: dir.to_path_buf(),
                 outcome: ReleaseArchiveOutcome::Kept {
@@ -637,14 +640,15 @@ pub fn release_archive(
             &staged.dir.join("shdeps"),
             Some(&dir.join("shdeps")),
             &["__api", "version"],
+            now.map(|_| record),
         )
     } else {
         Ok(None)
     };
     if let Ok(Some(obstacle)) = met {
         let _ = fs::remove_dir_all(&staged.dir);
-        if let Some((record, now)) = obstacles {
-            crate::launch_probe::remember(record, &release.tag, &obstacle, now);
+        if let Some(now) = now {
+            record.remember(&release.tag, &obstacle, now);
         }
         return Ok(ReleaseArchiveSummary {
             dir: dir.to_path_buf(),
@@ -676,6 +680,9 @@ pub fn release_archive(
 
     crate::release_activate::activate(&staged, dir, &next_metadata)
         .map_err(ReleaseArchiveFailure::Activate)?;
+    if !client.is_local() {
+        record.forget();
+    }
 
     if let Some(missing) = repairing_current {
         Ok(ReleaseArchiveSummary {
@@ -814,8 +821,8 @@ mod tests {
     use crate::github::{Asset, Release};
     use crate::http::Client;
     use crate::install_metadata::{Metadata, Method, write};
-    use crate::launch_probe::Obstacle;
-    use crate::process::{Launch, Output, Runner};
+    use crate::launch_probe::{Approval, Obstacle, Record};
+    use crate::process::{Launch, Output, Runner, Verdict};
     use crate::release_artifact::Pair;
     use crate::runtime::Env;
     use crate::start_failure::{Kind, StartFailure};
@@ -825,6 +832,8 @@ mod tests {
         outputs: BTreeMap<(String, Vec<String>), Output>,
         /// How the staged binary launches; everything else is allowed.
         new_launch: Option<Launch>,
+        /// What the security software says about every program.
+        verdict: Option<Verdict>,
         launches: std::sync::Mutex<Vec<(PathBuf, Vec<String>)>>,
     }
 
@@ -870,6 +879,10 @@ mod tests {
                 ))
                 .cloned()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing fake command"))
+        }
+
+        fn verdict(&self, _program: &Path) -> Verdict {
+            self.verdict.unwrap_or(Verdict::Silent)
         }
 
         fn launch(&self, program: &Path, args: &[&str], _timeout: Duration) -> io::Result<Launch> {
@@ -1376,8 +1389,16 @@ mod tests {
             releases_json("v2026.05.24").into_bytes(),
         );
 
-        let summary =
-            release_archive(&dir, None, &metadata, &env, &FakeRunner::default(), &client).unwrap();
+        let summary = release_archive(
+            &dir,
+            &Record::new(&dir, "shdeps"),
+            None,
+            &metadata,
+            &env,
+            &FakeRunner::default(),
+            &client,
+        )
+        .unwrap();
 
         assert_eq!(
             summary.outcome,
@@ -1395,28 +1416,38 @@ mod tests {
 
     #[test]
     fn release_archive_self_update_keeps_the_live_install_when_the_new_binary_does_not_start() {
-        let refused = Obstacle::Refused {
+        let refused = |approval| Obstacle::Refused {
             sha256: checksum::sha256_hex(b"new binary"),
+            approval,
         };
         let reason = "no loader".to_owned();
-        for (launch, obstacle, launches) in [
-            (Launch::Refused, refused, 1),
+        for (launch, verdict, obstacle, launches) in [
+            (Launch::Refused, None, refused(Approval::Unnoticed), 1),
+            // Its answer makes a start unnecessary.
+            (
+                Launch::Refused,
+                Some(Verdict::Refuses),
+                refused(Approval::Noticed),
+                0,
+            ),
             // The installed program is started too, to see that it can.
             (
                 Launch::Impossible(StartFailure {
                     kind: Kind::Library,
                     reason: reason.clone(),
                 }),
+                None,
                 Obstacle::CannotStart { reason },
                 2,
             ),
         ] {
-            assert_self_update_keeps_the_live_install(launch, &obstacle, launches);
+            assert_self_update_keeps_the_live_install(launch, verdict, &obstacle, launches);
         }
     }
 
     fn assert_self_update_keeps_the_live_install(
         launch: Launch,
+        verdict: Option<Verdict>,
         obstacle: &Obstacle,
         launch_count: usize,
     ) {
@@ -1426,7 +1457,8 @@ mod tests {
         let live = dir.join("shdeps");
         fs::write(&live, "old binary").unwrap();
         fs::set_permissions(&live, fs::Permissions::from_mode(0o755)).unwrap();
-        let record = root.join("refused");
+        let state = root.join("state");
+        let record = Record::new(&state, "shdeps");
         let mut metadata = Metadata::new(Method::Release);
         metadata.tag = Some("v2026.05.23".to_owned());
         let env = FakeEnv::new()
@@ -1446,6 +1478,7 @@ mod tests {
             .with(&format!("{archive_url}.sha256"), checksum.into_bytes());
         let refusing = FakeRunner {
             new_launch: Some(launch),
+            verdict,
             ..FakeRunner::default()
         };
 
@@ -1453,7 +1486,8 @@ mod tests {
         for now in [1_000, 2_000] {
             let summary = release_archive(
                 &dir,
-                Some((&record, now)),
+                &record,
+                Some(now),
                 &metadata,
                 &env,
                 &refusing,
@@ -1473,7 +1507,11 @@ mod tests {
         }
         let launches = refusing.launches.lock().unwrap();
         assert_eq!(launches.len(), launch_count, "{launches:?}");
-        assert_eq!(launches[0].1, ["__api", "version"]);
+        assert!(
+            launches
+                .iter()
+                .all(|(_, args)| args == &["__api", "version"])
+        );
         assert_eq!(
             client
                 .urls()
@@ -1487,16 +1525,30 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
         left.sort();
-        assert_eq!(left, ["refused", "shdeps"], "staging must be removed");
+        assert_eq!(left, ["shdeps", "state"], "staging must be removed");
 
-        // An explicit `self-update` tries again and installs once allowed.
-        let summary =
-            release_archive(&dir, None, &metadata, &env, &FakeRunner::default(), &client).unwrap();
+        // An explicit `self-update` tries again and installs once allowed, and
+        // so does the next update after the approval of a program that waits.
+        let allowing = FakeRunner {
+            verdict: verdict.map(|_| Verdict::Allows),
+            ..FakeRunner::default()
+        };
+        let summary = release_archive(
+            &dir,
+            &record,
+            verdict.map(|_| 2_001),
+            &metadata,
+            &env,
+            &allowing,
+            &client,
+        )
+        .unwrap();
         assert!(matches!(
             summary.outcome,
             ReleaseArchiveOutcome::Updated { .. }
         ));
         assert_eq!(fs::read(&live).unwrap(), b"new binary");
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
     }
 
     #[test]
@@ -1530,8 +1582,16 @@ mod tests {
                 checksum.into_bytes(),
             );
 
-        let summary =
-            release_archive(&dir, None, &metadata, &env, &FakeRunner::default(), &client).unwrap();
+        let summary = release_archive(
+            &dir,
+            &Record::new(&root, "shdeps"),
+            None,
+            &metadata,
+            &env,
+            &FakeRunner::default(),
+            &client,
+        )
+        .unwrap();
 
         assert_eq!(
             summary.outcome,
@@ -1591,8 +1651,16 @@ mod tests {
                 checksum.into_bytes(),
             );
 
-        let summary =
-            release_archive(&dir, None, &metadata, &env, &FakeRunner::default(), &client).unwrap();
+        let summary = release_archive(
+            &dir,
+            &Record::new(&root, "shdeps"),
+            None,
+            &metadata,
+            &env,
+            &FakeRunner::default(),
+            &client,
+        )
+        .unwrap();
 
         assert_eq!(
             summary.outcome,
@@ -1639,8 +1707,16 @@ mod tests {
                 b"bad checksum".to_vec(),
             );
 
-        let failure = release_archive(&dir, None, &metadata, &env, &FakeRunner::default(), &client)
-            .unwrap_err();
+        let failure = release_archive(
+            &dir,
+            &Record::new(&root, "shdeps"),
+            None,
+            &metadata,
+            &env,
+            &FakeRunner::default(),
+            &client,
+        )
+        .unwrap_err();
 
         // A release archive is untrusted until checksum verification and
         // required-file validation both pass. A bad candidate must never move

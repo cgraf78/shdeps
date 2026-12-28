@@ -20,7 +20,7 @@ use crate::github_release_install;
 use crate::hooks::MutationIntent;
 use crate::http::Client;
 use crate::jobs;
-use crate::launch_probe::{self, Obstacle};
+use crate::launch_probe::{self, Obstacle, Record};
 use crate::manifest::{self, ManifestEntry};
 use crate::method;
 use crate::platform::RuntimeEnv;
@@ -523,6 +523,7 @@ pub(crate) fn install_request(
             mutation.begin()?;
         }
         link_existing_extras(context.roots, request.name)?;
+        Record::new(&context.roots.state_dir, request.name).forget();
         cancellation::check()?;
         if let Some(mutation) = context.mutation.as_deref_mut() {
             let _ = mutation.resolve(false)?;
@@ -646,6 +647,9 @@ pub(crate) fn install_request(
                 mutation.begin()?;
             }
             link_existing_extras(context.roots, request.name)?;
+            if !local {
+                Record::new(&context.roots.state_dir, request.name).forget();
+            }
             cancellation::check()?;
             if let Some(mutation) = context.mutation.as_deref_mut() {
                 let _ = mutation.resolve(false)?;
@@ -777,7 +781,7 @@ pub(crate) fn install_request(
     let elsewhere = command_elsewhere(request, context);
     let replaces_command = context.check_launch
         && (process::executable_path(request.public_bin) || elsewhere.is_some());
-    let obstacle_path = stamp::remote_path(&context.roots.state_dir, request.name, "refused");
+    let record = Record::new(&context.roots.state_dir, request.name);
     let kept = current_version
         .clone()
         .unwrap_or_else(|| "the installed version".to_owned());
@@ -799,12 +803,7 @@ pub(crate) fn install_request(
         }
     };
     if replaces_command && !local {
-        if let Some(obstacle) = launch_probe::recent(
-            &obstacle_path,
-            &selection.tag,
-            context.options.now,
-            context.runner,
-        ) {
+        if let Some(obstacle) = record.recent(&selection.tag, context.options.now, context.runner) {
             return Ok(keep(&obstacle));
         }
     }
@@ -944,7 +943,13 @@ pub(crate) fn install_request(
             } else {
                 Some(request.public_bin.to_path_buf())
             };
-            met = launch_probe::obstacle(context.runner, staged, old.as_deref(), args)?;
+            met = launch_probe::obstacle(
+                context.runner,
+                staged,
+                old.as_deref(),
+                args,
+                (!local).then_some(&record),
+            )?;
             if met.is_some() {
                 return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
             }
@@ -961,12 +966,7 @@ pub(crate) fn install_request(
         if local {
             return Ok(keep(&obstacle));
         }
-        launch_probe::remember(
-            &obstacle_path,
-            &selection.tag,
-            &obstacle,
-            context.options.now,
-        );
+        record.remember(&selection.tag, &obstacle, context.options.now);
         // A stamp from an earlier check must not report the kept version as
         // fresh while the newer one waits.
         if owned {
@@ -977,7 +977,7 @@ pub(crate) fn install_request(
         return Ok(keep(&obstacle));
     }
     published?;
-    launch_probe::forget(&obstacle_path);
+    record.forget();
     if local {
         // An older answer from GitHub would take the new version back.
         github::invalidate_release_checks(&context.roots.state_dir, request.name)?;

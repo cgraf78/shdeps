@@ -162,23 +162,34 @@ impl StateLock {
 
 /// Replaces a state file with `content` using a same-directory temp file.
 pub fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    write_atomic_impl(path, content, false)
+    write_atomic_impl(path, content.as_bytes(), None, false)
+}
+
+/// Replaces a state file with bytes that only its owner can read, whatever the
+/// mode of the file that was there.
+pub(crate) fn write_private(path: &Path, content: &[u8]) -> Result<()> {
+    write_atomic_impl(path, content, Some(0o600), false)
 }
 
 /// Replaces a state file only if cancellation is still clear at publication.
 pub(crate) fn write_atomic_cancellable(path: &Path, content: &str) -> Result<()> {
     crate::cancellation::check()?;
-    write_atomic_impl(path, content, true)
+    write_atomic_impl(path, content.as_bytes(), None, true)
 }
 
-fn write_atomic_impl(path: &Path, content: &str, cancellable: bool) -> Result<()> {
+fn write_atomic_impl(
+    path: &Path,
+    content: &[u8],
+    fixed_mode: Option<u32>,
+    cancellable: bool,
+) -> Result<()> {
     // A concurrent acknowledge may remove parent dirs between our mkdir and
     // file creation (parallel tools sharing a marker tree); recreate and
     // retry instead of failing the write. Bounded: a genuinely broken path
     // still surfaces after the retries.
     let mut attempts = 0;
     loop {
-        match write_atomic_once(path, content, cancellable) {
+        match write_atomic_once(path, content, fixed_mode, cancellable) {
             Ok(()) => return Ok(()),
             Err(error) if is_concurrent_removal(&error) && attempts < 2 => {
                 attempts += 1;
@@ -197,7 +208,15 @@ fn is_concurrent_removal(error: &crate::Error) -> bool {
     )
 }
 
-fn write_atomic_once(path: &Path, content: &str, cancellable: bool) -> Result<()> {
+/// `fixed_mode` replaces the default for a new file and the mode that an
+/// existing one has.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn write_atomic_once(
+    path: &Path,
+    content: &[u8],
+    fixed_mode: Option<u32>,
+    cancellable: bool,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -210,10 +229,12 @@ fn write_atomic_once(path: &Path, content: &str, cancellable: bool) -> Result<()
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
-        let prior_mode = fs::symlink_metadata(path)
-            .ok()
-            .filter(|metadata| metadata.file_type().is_file())
-            .map(|metadata| metadata.mode() & 0o7777);
+        let prior_mode = fixed_mode.or_else(|| {
+            fs::symlink_metadata(path)
+                .ok()
+                .filter(|metadata| metadata.file_type().is_file())
+                .map(|metadata| metadata.mode() & 0o7777)
+        });
         #[cfg(unix)]
         options.mode(prior_mode.unwrap_or(0o666));
         let mut file = options.open(&temp)?;
@@ -221,7 +242,7 @@ fn write_atomic_once(path: &Path, content: &str, cancellable: bool) -> Result<()
         if let Some(mode) = prior_mode {
             fs::set_permissions(&temp, fs::Permissions::from_mode(mode))?;
         }
-        file.write_all(content.as_bytes())?;
+        file.write_all(content)?;
         file.sync_all()?;
         drop(file);
         if cancellable {

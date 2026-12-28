@@ -983,7 +983,12 @@ where
     };
     // A check of GitHub says nothing about the folder and the other way round.
     let local = source.is_local() && matches!(target, Target::ReleaseArchive(_));
-    if !local && stamp::remote_fresh(&stamp_path, freshness) {
+    let record = self_update::Record::new(&roots.state_dir, "shdeps");
+    let fresh = !local && stamp::remote_fresh(&stamp_path, freshness);
+    // The approval of the release that waits is worth a check of its own.
+    let approved =
+        fresh && matches!(target, Target::ReleaseArchive(_)) && record.take_approved(&Process);
+    if fresh && !approved {
         if options.verbose {
             writeln!(stderr, "shdeps: update self-check skipped; stamp is fresh")?;
         }
@@ -1018,10 +1023,10 @@ where
             if !local {
                 touch_self_update_stamp(&stamp_path, update_options.now, options, stderr)?;
             }
-            let refused = stamp::remote_path(&roots.state_dir, "shdeps", "refused");
             let result = self_update::release_archive(
                 &dir,
-                (!local).then_some((refused.as_path(), update_options.now)),
+                &record,
+                (!local).then_some(update_options.now),
                 &metadata,
                 &ProcessEnv,
                 &Process,
@@ -1037,7 +1042,8 @@ where
                     return Ok(false);
                 }
                 Err(error) => {
-                    if options.verbose {
+                    // The user approved a release and expects it now.
+                    if options.verbose || approved {
                         writeln!(
                             stderr,
                             "shdeps: update self-check failed ({error}); continuing"
@@ -1988,8 +1994,10 @@ where
             Ok(summary.exit_code())
         }
         Target::ReleaseArchive(metadata) => {
+            let roots = runtime::roots(&ProcessEnv, &options.overrides);
             match self_update::release_archive(
                 &dir,
+                &self_update::Record::new(&roots.state_dir, "shdeps"),
                 None,
                 &metadata,
                 &ProcessEnv,
@@ -3720,6 +3728,7 @@ mod tests {
     fn quiet_update_still_reports_a_self_update_that_does_not_start() {
         let refused = super::Obstacle::Refused {
             sha256: "abc123".to_owned(),
+            approval: super::self_update::Approval::Unnoticed,
         };
         let cannot_start = super::Obstacle::CannotStart {
             reason: "no loader".to_owned(),
