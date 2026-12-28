@@ -609,6 +609,63 @@ fn a_release_that_cannot_start_keeps_the_old_one() {
     }
 }
 
+/// Santa decides on some Macs which programs may start. Its own tool answers
+/// without the dialog that a refused start opens.
+#[test]
+fn only_an_update_that_somebody_watches_starts_what_santa_refuses() {
+    use std::os::unix::process::CommandExt as _;
+
+    let host = Host::new("santa", "owner/tool github:release tool\n");
+    host.release(REPO, "v1.0.0", &script("1.0.0"));
+    assert_run(&host.with_folder(&["update"]), 0, &[]);
+    host.program(
+        "fakebin/santactl",
+        "#!/bin/sh\necho \"$1 $2 $3\" >>\"$ASKED\"\necho 'Blocked (Unknown)'\n",
+    );
+    let (asked, started) = (host.dir.join("asked"), host.dir.join("started"));
+    // It would start here, which shows who believes the answer.
+    host.release(
+        REPO,
+        "v2.0.0",
+        &format!("#!/bin/sh\n: >'{}'\necho tool 2.0.0\n", started.display()),
+    );
+    let update = |attended: &str| {
+        let mut command = host.command(&["update"]);
+        command
+            .env("SHDEPS_RELEASE_DIR", host.dir.join("folder"))
+            .env("SHDEPS_HOOK_ATTENDED", attended)
+            .env("ASKED", &asked);
+        // Without the terminal of whoever runs this test.
+        // SAFETY: setsid is async-signal-safe and takes no pointers.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        host.run(&mut command)
+    };
+
+    if cfg!(target_os = "macos") {
+        let run = update("0");
+        assert_run(
+            &run,
+            0,
+            &["keeping 1.0.0; this system refused to start v2.0.0"],
+        );
+        assert!(!started.exists(), "started without anybody there");
+        assert_eq!(host.read("asked"), "fileinfo --key Expected Decision\n");
+        assert_eq!(host.installed("tool"), "tool 1.0.0");
+        fs::remove_file(&asked).unwrap();
+    }
+    // Only a Mac has Santa: elsewhere a program of that name means nothing.
+    let watched = if cfg!(target_os = "macos") { "1" } else { "0" };
+    assert_run(&update(watched), 0, &[]);
+    assert!(started.exists());
+    assert!(!asked.exists(), "asked although the start tells");
+    assert_eq!(host.installed("tool"), "tool 2.0.0");
+}
+
 #[test]
 fn what_is_remembered_of_github_neither_helps_nor_survives_an_installation() {
     let host = Host::new("stamps", "owner/tool github tool\n");
