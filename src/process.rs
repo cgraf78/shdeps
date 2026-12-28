@@ -67,6 +67,9 @@ impl Output {
 /// their own session, so they never have the update's terminal themselves.
 pub(crate) const HOOK_ATTENDED_ENV: &str = "SHDEPS_HOOK_ATTENDED";
 
+/// How long Santa may take to answer; it usually takes a third of a second.
+const SANTA_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Whether the host let a program start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Launch {
@@ -105,6 +108,13 @@ pub trait Runner {
     /// start here. Fakes allow everything unless a test models a failure.
     fn launch(&self, _program: &Path, _args: &[&str], _timeout: Duration) -> io::Result<Launch> {
         Ok(Launch::Allowed)
+    }
+
+    /// Returns whether the host's security software already says that it would
+    /// refuse to start `program`. Asking starts nothing and shows the user
+    /// nothing. `false` also means that nobody could be asked or answered.
+    fn refuses(&self, _program: &Path) -> bool {
+        false
     }
 
     /// Returns whether a user can react to this run (see
@@ -155,6 +165,10 @@ impl Runner for Process {
 
     fn launch(&self, program: &Path, args: &[&str], timeout: Duration) -> io::Result<Launch> {
         launch(program, args, timeout)
+    }
+
+    fn refuses(&self, program: &Path) -> bool {
+        santa_tool().is_some_and(|tool| santa_refuses(&tool, program, SANTA_TIMEOUT))
     }
 
     fn attended(&self) -> bool {
@@ -480,6 +494,32 @@ fn run(program: &str, args: &[&str], timeout: Option<Duration>) -> io::Result<Ou
     let mut command = Command::new(program);
     command.args(args);
     run_command(command, timeout)
+}
+
+/// The command line tool of Santa, which decides on some Macs which programs
+/// may start.
+fn santa_tool() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    // Scheduled runs often have a short PATH.
+    command_path("santactl")
+        .or_else(|| Some(PathBuf::from("/usr/local/bin/santactl")))
+        .filter(|tool| executable_path(tool))
+}
+
+/// Whether Santa's `tool` clearly expects to block `program`. Only what it says
+/// within `timeout` counts: one that hangs, fails, or says something new before
+/// that gives no answer.
+fn santa_refuses(tool: &Path, program: &Path, timeout: Duration) -> bool {
+    let (Some(tool), Some(program)) = (tool.to_str(), program.to_str()) else {
+        return false;
+    };
+    let args = ["fileinfo", "--key", "Expected Decision", program];
+    run(tool, &args, Some(timeout)).is_ok_and(|output| {
+        let decision = output.stdout.trim_start();
+        decision.starts_with("Blocked") || decision.starts_with("Blocklist")
+    })
 }
 
 fn launch(program: &Path, args: &[&str], timeout: Duration) -> io::Result<Launch> {
@@ -1693,6 +1733,43 @@ printf %s "$pid"; exit 1"#;
             );
         }
         released.join().unwrap();
+    }
+
+    #[test]
+    fn only_a_clear_answer_of_santa_is_a_refusal() {
+        let dir = crate::test_support::temp_dir("santa-answer");
+        let tool = dir.join("santactl");
+        let program = Path::new("/some where/new tool");
+        let long = Duration::from_secs(60);
+        for (script, expected) in [
+            ("echo 'Blocked (Unknown)'", true),
+            ("echo 'Blocklist'", true),
+            ("echo 'Allowed (Binary)'", false),
+            ("echo 'Allowlist'", false),
+            ("echo 'Not blocked'", false),
+            ("echo 'Unknown'", false),
+            ("exit 1", false),
+            // The question is about this file, whatever its name.
+            (
+                "[ \"$*\" = 'fileinfo --key Expected Decision /some where/new tool' ] && [ $# = 4 ] && echo Blocked",
+                true,
+            ),
+        ] {
+            crate::test_support::write_executable(&tool, format!("#!/bin/sh\n{script}\n"));
+            assert_eq!(
+                super::santa_refuses(&tool, program, long),
+                expected,
+                "{script}"
+            );
+        }
+        assert!(!super::santa_refuses(&dir.join("missing"), program, long));
+        // The limit is what ends this one: its answer would come later.
+        crate::test_support::write_executable(&tool, "#!/bin/sh\nsleep 5\necho Blocked\n");
+        assert!(!super::santa_refuses(
+            &tool,
+            program,
+            Duration::from_millis(50)
+        ));
     }
 
     #[test]

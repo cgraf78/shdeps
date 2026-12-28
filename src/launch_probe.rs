@@ -7,6 +7,11 @@
 //! version when the host refuses. Where approvals are by content hash rather
 //! than path, approving the staged copy also covers the published one.
 //!
+//! The start also opens the dialog in which the user approves the binary. When
+//! nobody watches the update, that dialog only interrupts somebody's work. So
+//! an unattended run first asks the security software, where that can answer
+//! without a start (see `Runner::refuses`), and starts nothing that it refuses.
+//!
 //! A binary can also be unable to start at all: built for another system or for
 //! a newer C library, or in need of a loader or library that is missing here
 //! (see `start_failure`). Then the old version stays too, unless the program
@@ -32,7 +37,8 @@ use crate::state;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long unattended runs leave such a release alone. Each attempt downloads
-/// the asset and may open an approval dialog on the user's screen.
+/// the asset, and may open an approval dialog on the user's screen where the
+/// security software cannot be asked.
 const UNATTENDED_RETRY_SECS: u64 = 6 * 60 * 60;
 
 /// Tells a release that a hook installs that the user asked for a
@@ -67,12 +73,19 @@ pub(crate) fn obstacle(
 ) -> Result<Option<Obstacle>> {
     // Security software may take the file away together with the process.
     let sha256 = checksum::sha256_hex(&fs::read(new)?);
-    Ok(match runner.launch(new, args, TIMEOUT)? {
+    let ask_first = !runner.attended();
+    let launch = |program: &Path| {
+        if ask_first && runner.refuses(program) {
+            return Ok(Launch::Refused);
+        }
+        runner.launch(program, args, TIMEOUT)
+    };
+    Ok(match launch(new)? {
         Launch::Allowed => None,
         Launch::Refused => Some(Obstacle::Refused { sha256 }),
         Launch::Impossible(failure) => match old {
             None => None,
-            Some(old) => match runner.launch(old, args, TIMEOUT)? {
+            Some(old) => match launch(old)? {
                 Launch::Impossible(same) if same.kind == failure.kind => None,
                 _ => Some(Obstacle::CannotStart {
                     reason: failure.reason,
@@ -220,7 +233,13 @@ mod tests {
     }
 
     /// Answers each launch by the name of the program.
-    struct Launches;
+    #[derive(Default)]
+    struct Launches {
+        attended: bool,
+        /// Programs that the security software says it refuses.
+        known: &'static [&'static str],
+        started: std::cell::RefCell<Vec<String>>,
+    }
 
     impl Runner for Launches {
         fn exists(&self, _command: &str) -> bool {
@@ -231,8 +250,19 @@ mod tests {
             unreachable!("the probe only launches")
         }
 
+        fn attended(&self) -> bool {
+            self.attended
+        }
+
+        fn refuses(&self, program: &Path) -> bool {
+            assert!(!self.attended, "an attended run opens the dialog");
+            self.known.iter().any(|name| program.ends_with(name))
+        }
+
         fn launch(&self, program: &Path, _: &[&str], _: Duration) -> io::Result<Launch> {
-            Ok(match program.file_name().unwrap().to_str().unwrap() {
+            let name = program.file_name().unwrap().to_str().unwrap();
+            self.started.borrow_mut().push(name.to_owned());
+            Ok(match name {
                 "works" => Launch::Allowed,
                 "refused" => Launch::Refused,
                 "library" => Launch::Impossible(StartFailure {
@@ -280,11 +310,63 @@ mod tests {
         ] {
             let old_path = old.map(path);
             assert_eq!(
-                &obstacle(&Launches, &path(new), old_path.as_deref(), &["--version"]).unwrap(),
+                &obstacle(
+                    &Launches::default(),
+                    &path(new),
+                    old_path.as_deref(),
+                    &["--version"]
+                )
+                .unwrap(),
                 expected,
                 "new={new} old={old:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_unattended_run_starts_nothing_that_is_known_to_be_refused() {
+        let dir = crate::test_support::temp_dir("launch-known-refusal");
+        let path = |name: &str| {
+            std::fs::write(dir.join(name), name).unwrap();
+            dir.join(name)
+        };
+        let (refused, library, works) = (path("refused"), path("library"), path("works"));
+        let meet = |runner: &Launches, new: &Path, old: &Path| {
+            let met = obstacle(runner, new, Some(old), &["--version"]).unwrap();
+            (met, runner.started.take())
+        };
+        let expected = Some(Obstacle::Refused {
+            sha256: crate::checksum::sha256_hex(b"refused"),
+        });
+        let known = &["refused"];
+        let unattended = Launches {
+            known,
+            ..Launches::default()
+        };
+        assert_eq!(
+            meet(&unattended, &refused, &works),
+            (expected.clone(), vec![])
+        );
+        // The user who watches gets the dialog, which only a start opens.
+        let attended = Launches {
+            attended: true,
+            known,
+            ..Launches::default()
+        };
+        let started = vec!["refused".to_owned()];
+        assert_eq!(
+            meet(&attended, &refused, &works),
+            (expected.clone(), started.clone())
+        );
+        // Without an answer the start tells, as on every other host.
+        assert_eq!(
+            meet(&Launches::default(), &refused, &works),
+            (expected, started)
+        );
+        // The old program is not started either.
+        let (met, started) = meet(&unattended, &library, &refused);
+        assert!(matches!(met, Some(Obstacle::CannotStart { .. })));
+        assert_eq!(started, ["library"]);
     }
 
     #[test]

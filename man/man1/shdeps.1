@@ -397,7 +397,10 @@ architecture, may not be executed, or needs a loader or library that is missing
 or too old here. A change from another method fails then too. If the installed
 program fails to start in the same way, it is replaced.
 A program that starts and then fails is installed.
-Runs without a terminal
+Runs without a terminal ask
+.B santactl
+first, where Santa is installed, and do not start what it refuses, since that
+start opens its approval dialog. They
 try a refused or unstartable release again after six hours. First installations
 and
 .B \-\-reinstall

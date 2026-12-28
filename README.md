@@ -334,9 +334,13 @@ installed versions). If the system kills it or does not permit the launch, the
 installed version stays in place and the update reports a warning with the
 SHA-256 to approve. Approve it, then update again. If the installed command
 came from another method, the change to a release fails instead and the old
-command stays. Runs without a terminal try
-a refused release again after six hours, because each attempt downloads it and
-may open an approval dialog.
+command stays.
+
+On a Mac with Santa, starting a refused binary opens the approval dialog. An
+update in a terminal does that. A run without a terminal asks `santactl` first
+and does not start a new release that Santa refuses, so this check opens no
+dialog while nobody watches. Such runs try a refused release again after six
+hours, because each attempt downloads it.
 
 The same check protects the installed command from a release that cannot start
 on this system at all: one built for another architecture, one that the system
