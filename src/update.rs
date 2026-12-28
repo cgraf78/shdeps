@@ -10121,6 +10121,94 @@ version() { printf 'saw-pkg\n'; }
     }
 
     #[test]
+    fn update_github_release_installs_a_refused_release_as_soon_as_it_is_approved() {
+        for archive in [true, false] {
+            let (fixture, mut runner, url) = refused_release_fixture("release-approved", archive);
+            runner.answers = true;
+            let public = fixture.roots.bin_dir.join("tool");
+            let state = fixture.roots.state_dir.join("owner");
+            let kept = state.join("tool.refused-program.stamp");
+            let update = |runner: &FakeRunner, now| {
+                let options = Options {
+                    now,
+                    force: true,
+                    ..Options::default()
+                };
+                let item = update_refused_release(&fixture, runner, options);
+                let requests = fixture.client.requests.lock().unwrap();
+                let downloads = requests
+                    .iter()
+                    .filter(|request| format!("{request:?}").contains(&url))
+                    .count();
+                (item, downloads)
+            };
+
+            // However long it takes, one download and no start.
+            for now in [1_000_000, 1_001_800, 9_000_000] {
+                let (item, downloads) = update(&runner, now);
+                assert_eq!(item.reason, super::ItemReason::ReleaseRefused, "{item:?}");
+                assert_eq!(item.status, super::ItemStatus::Warning);
+                assert!(item.detail.contains("v2.0.0 waits for"), "{item:?}");
+                assert_eq!((downloads, launches(&runner)), (1, 0), "now={now}");
+                assert_eq!(fs::read(&kept).unwrap(), b"new binary");
+                assert_eq!(fs::read(&public).unwrap(), b"#!/bin/sh\n");
+            }
+
+            runner.refuses = None;
+            let (item, downloads) = update(&runner, 9_000_001);
+            assert_eq!(item.status, super::ItemStatus::Changed, "{item:?}");
+            assert_eq!((downloads, launches(&runner)), (2, 1));
+            assert_eq!(fs::read(&public).unwrap(), b"new binary");
+            assert!(!kept.exists() && !state.join("tool.refused.stamp").exists());
+        }
+    }
+
+    #[test]
+    fn update_github_release_tries_a_refused_start_that_was_said_to_be_allowed_only_seldom() {
+        let (fixture, mut runner, _) = refused_release_fixture("release-contradiction", true);
+        // It is refused although the answer is that it may start. Each attempt
+        // starts it twice, in case the approval has only just arrived.
+        runner.answers = true;
+        runner.refuses = None;
+        runner.refuses_all = true;
+        for (now, starts) in [(1_000_000, 2), (1_001_800, 2), (1_021_600, 4)] {
+            let options = Options {
+                now,
+                force: true,
+                ..Options::default()
+            };
+            let item = update_refused_release(&fixture, &runner, options);
+            assert_eq!(item.reason, super::ItemReason::ReleaseRefused, "{item:?}");
+            assert!(item.detail.contains("refused to start"), "{item:?}");
+            assert_eq!(launches(&runner), starts, "now={now}");
+        }
+    }
+
+    #[test]
+    fn update_github_release_drops_a_refused_program_that_was_installed_by_other_means() {
+        let (fixture, mut runner, _) = refused_release_fixture("release-elsewhere", false);
+        runner.answers = true;
+        update_refused_release(&fixture, &runner, Options::default());
+        let state = fixture.roots.state_dir.join("owner");
+        assert!(state.join("tool.refused-program.stamp").exists());
+
+        let public = fixture.roots.bin_dir.join("tool");
+        let runner = FakeRunner {
+            answers: true,
+            refuses: runner.refuses,
+            ..FakeRunner::default()
+                .with_success("uname", ["-m"], "x86_64\n")
+                .with_success(public.to_str().unwrap(), ["--version"], "tool 2.0.0\n")
+        };
+        let item = update_refused_release(&fixture, &runner, Options::default());
+
+        assert_eq!(item.status, super::ItemStatus::Current, "{item:?}");
+        for kind in ["refused", "refused-program"] {
+            assert!(!state.join(format!("tool.{kind}.stamp")).exists(), "{kind}");
+        }
+    }
+
+    #[test]
     fn update_github_release_keeps_the_working_command_when_the_new_binary_cannot_start() {
         for archive in [true, false] {
             let (fixture, mut runner, _) = refused_release_fixture("release-no-start", archive);
@@ -16201,6 +16289,8 @@ version() { printf 'saw-pkg\n'; }
         commands: std::collections::BTreeSet<String>,
         /// Content of a binary that this host refuses to start.
         refuses: Option<Vec<u8>>,
+        /// Whether its security software also answers when it is only asked.
+        answers: bool,
         /// Contents of the programs that cannot start here, and why.
         cannot_start: Vec<(Vec<u8>, StartFailureKind)>,
         refuses_all: bool,
@@ -16480,6 +16570,18 @@ version() { printf 'saw-pkg\n'; }
             } else {
                 crate::process::Launch::Allowed
             })
+        }
+
+        fn verdict(&self, program: &Path) -> crate::process::Verdict {
+            use crate::process::Verdict;
+
+            if !self.answers {
+                Verdict::Silent
+            } else if self.refuses == Some(fs::read(program).unwrap()) {
+                Verdict::Refuses
+            } else {
+                Verdict::Allows
+            }
         }
 
         fn attended(&self) -> bool {

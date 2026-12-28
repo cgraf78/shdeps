@@ -570,6 +570,9 @@ pub(crate) fn remove_builtin_with_evidence(
             if had_proof {
                 summary.note_removed(proof);
             }
+            // Nobody is left to ask about a release that could not take the
+            // package's place.
+            crate::launch_probe::Record::new(&roots.state_dir, &entry.name).forget();
         }
         method::GITHUB_REPO => {
             let repo_root = locked_repo_root.expect("validated above");
@@ -2333,6 +2336,9 @@ mod tests {
             "pkg-tool",
         )
         .unwrap();
+        // A release that could not take the package's place.
+        fixture.write_state("pkg-tool.refused.stamp", "v2\nabc\n1\n");
+        fixture.write_state("pkg-tool.refused-program.stamp", "program");
 
         let summary = remove_for_test(
             &ManifestEntry::new("pkg-tool", "pkg", "pkg-tool", ""),
@@ -2340,6 +2346,10 @@ mod tests {
         )
         .unwrap();
 
+        for kind in ["refused", "refused-program"] {
+            let stamp = crate::stamp::remote_path(&fixture.roots.state_dir, "pkg-tool", kind);
+            assert!(!stamp.exists(), "{kind}");
+        }
         assert!(summary.preserved_package);
         assert!(fixture.roots.bin_dir.join("pkg-tool").exists());
         assert!(!crate::package_proof::path(&fixture.roots.state_dir, "pkg-tool").exists());
@@ -2378,6 +2388,19 @@ mod tests {
         let state = &fixture.roots.state_dir;
         assert!(!state.join("owner/tool.repo.pull-failure").exists());
         assert!(state.join("owner/tool.extra.repo.pull-failure").exists());
+    }
+
+    #[test]
+    fn remove_stamps_removes_a_refused_program_with_its_record() {
+        let fixture = Fixture::new("stamp-refused");
+        fixture.write_state("owner/tool.refused.stamp", "v2\nabc\n1\n");
+        fixture.write_state("owner/tool.refused-program.stamp", "program");
+
+        let mut summary = Summary::default();
+        remove_stamps(&fixture.roots.state_dir, "owner/tool", &mut summary).unwrap();
+
+        let left = fs::read_dir(fixture.roots.state_dir.join("owner")).unwrap();
+        assert_eq!(left.count(), 0);
     }
 
     #[test]

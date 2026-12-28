@@ -116,6 +116,8 @@ impl Host {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        use std::os::unix::process::CommandExt as _;
+
         let mut command = Command::new(env!("CARGO_BIN_EXE_shdeps"));
         command
             .env_clear()
@@ -139,6 +141,14 @@ impl Host {
                 format!("{}:/usr/bin:/bin", self.dir.join("fakebin").display()),
             )
             .args(args);
+        // Without the terminal of whoever runs this test, nobody is there.
+        // SAFETY: setsid is async-signal-safe and takes no pointers.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
         command
     }
 
@@ -171,21 +181,27 @@ impl Host {
 
     /// Runs against a GitHub that has what the folder has.
     fn with_github(&self, args: &[&str]) -> Run {
+        self.on_github(REPO, &mut self.command(args))
+    }
+
+    /// Likewise, for one repository and a prepared command.
+    fn on_github(&self, repo: &str, command: &mut Command) -> Run {
         self.program(
             "github/curl",
             r#"#!/bin/sh
 url=$(sed -n 's/^url = "\(.*\)"$/\1/p')
 case $url in
-  */releases/latest) echo "https://github.com/owner/tool/releases/tag/$TAG" ;;
-  https://api.github.com/*) cat "$FOLDER/owner/tool/releases.json" ;;
-  *) cat "$FOLDER/owner/tool/${url#*/releases/download/}" ;;
+  */releases/latest) echo "https://github.com/$REPO/releases/tag/$TAG" ;;
+  https://api.github.com/*) cat "$FOLDER/$REPO/releases.json" ;;
+  *) cat "$FOLDER/$REPO/${url#*/releases/download/}" ;;
 esac
 "#,
         );
-        let releases = self.read("folder/owner/tool/releases.json");
+        let releases = self.read(&format!("folder/{repo}/releases.json"));
         let tag = releases.split('"').nth(3).unwrap();
         self.run(
-            self.command(args)
+            command
+                .env("REPO", repo)
                 .env("TAG", tag)
                 .env("FOLDER", self.dir.join("folder"))
                 .env(
@@ -197,6 +213,30 @@ esac
                     ),
                 ),
         )
+    }
+
+    /// Lets Santa's tool say what the file `decision` holds.
+    fn santa(&self, decision: &str) {
+        let decide = "#!/bin/sh\ncat \"$(dirname \"$0\")/../decision\"\n";
+        self.program("fakebin/santactl", decide);
+        self.write("decision", decision);
+    }
+
+    /// Records that `tag` was refused, as a run before did.
+    fn refuse(&self, name: &str, tag: &str) {
+        let sum = sha256_hex(b"program");
+        self.write(
+            &format!("state/{name}.refused.stamp"),
+            format!("{tag}\n{sum}\n1\n"),
+        );
+        self.write(&format!("state/{name}.refused-program.stamp"), "program");
+    }
+
+    /// Which files of such a record are there.
+    fn refused(&self, name: &str) -> Vec<bool> {
+        ["refused", "refused-program"]
+            .map(|kind| self.dir.join(format!("state/{name}.{kind}.stamp")).exists())
+            .to_vec()
     }
 
     fn installed(&self, cmd: &str) -> String {
@@ -613,8 +653,6 @@ fn a_release_that_cannot_start_keeps_the_old_one() {
 /// without the dialog that a refused start opens.
 #[test]
 fn only_an_update_that_somebody_watches_starts_what_santa_refuses() {
-    use std::os::unix::process::CommandExt as _;
-
     let host = Host::new("santa", "owner/tool github:release tool\n");
     host.release(REPO, "v1.0.0", &script("1.0.0"));
     assert_run(&host.with_folder(&["update"]), 0, &[]);
@@ -635,14 +673,6 @@ fn only_an_update_that_somebody_watches_starts_what_santa_refuses() {
             .env("SHDEPS_RELEASE_DIR", host.dir.join("folder"))
             .env("SHDEPS_HOOK_ATTENDED", attended)
             .env("ASKED", &asked);
-        // Without the terminal of whoever runs this test.
-        // SAFETY: setsid is async-signal-safe and takes no pointers.
-        unsafe {
-            command.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
         host.run(&mut command)
     };
 
@@ -664,6 +694,84 @@ fn only_an_update_that_somebody_watches_starts_what_santa_refuses() {
     assert!(started.exists());
     assert!(!asked.exists(), "asked although the start tells");
     assert_eq!(host.installed("tool"), "tool 2.0.0");
+}
+
+#[test]
+fn a_release_that_santa_refused_is_installed_by_the_first_update_after_its_approval() {
+    let host = Host::new("santa-waits", "owner/tool github:release tool\n");
+    host.release(REPO, "v1.0.0", &script("1.0.0"));
+    assert_run(&host.with_github(&["update"]), 0, &[]);
+    host.santa("Blocked (Unknown)\n");
+    host.release(REPO, "v2.0.0", &script("2.0.0"));
+    let kept = host.dir.join("state/owner/tool.refused-program.stamp");
+
+    // Only a Mac has Santa.
+    if cfg!(target_os = "macos") {
+        for _ in 0..2 {
+            let run = host.with_github(&["--force", "update"]);
+            assert_run(
+                &run,
+                0,
+                &["keeping 1.0.0; v2.0.0 waits for your approval in Santa"],
+            );
+            assert_eq!(host.installed("tool"), "tool 1.0.0");
+            assert_eq!(fs::read_to_string(&kept).unwrap(), script("2.0.0"));
+        }
+        assert_eq!(host.refused(REPO), [true, true]);
+        host.santa("Allowed by rule\n");
+    }
+    assert_run(&host.with_github(&["--force", "update"]), 0, &[]);
+    assert_eq!(host.installed("tool"), "tool 2.0.0");
+    assert_eq!(host.refused(REPO), [false, false]);
+}
+
+/// Whoever watches may stop the update while the dialog is open. That says
+/// nothing about the release.
+#[test]
+fn a_signal_during_a_question_to_santa_is_no_refusal() {
+    let host = Host::new("santa-signal", "owner/tool github:release tool\n");
+    host.release(REPO, "v1.0.0", &script("1.0.0"));
+    assert_run(&host.with_github(&["update"]), 0, &[]);
+    let allowed = host.dir.join("allowed");
+    let body = format!(
+        "#!/bin/sh\n[ -e '{}' ] || kill -KILL $$\necho tool 2.0.0\n",
+        allowed.display()
+    );
+    host.release(REPO, "v2.0.0", &body);
+    host.program(
+        "fakebin/santactl",
+        "#!/bin/sh\nkill -TERM $PPID\nexec sleep 30\n",
+    );
+    let mut watched = host.command(&["--force", "update"]);
+    let run = host.on_github(REPO, watched.env("SHDEPS_HOOK_ATTENDED", "1"));
+    // Only a Mac has Santa. Without it, the refused start is all there is to know.
+    if cfg!(target_os = "macos") {
+        assert_eq!(run.code, Some(143), "{}", run.shown);
+        assert_eq!(host.refused(REPO), [false, false]);
+    } else {
+        assert_run(&run, 0, &["refused to start v2.0.0"]);
+        assert_eq!(host.refused(REPO), [true, false]);
+        fs::remove_file(host.dir.join("state/owner/tool.refused.stamp")).unwrap();
+    }
+    assert_eq!(host.installed("tool"), "tool 1.0.0");
+
+    host.santa("Allowed by rule\n");
+    fs::write(&allowed, "").unwrap();
+    assert_run(&host.with_github(&["--force", "update"]), 0, &[]);
+    assert_eq!(host.installed("tool"), "tool 2.0.0");
+}
+
+#[test]
+fn a_record_of_a_refusal_goes_when_github_has_nothing_newer_but_not_because_of_a_folder() {
+    let host = Host::new("santa-record", "owner/tool github:release tool\n");
+    host.release(REPO, "v1.0.0", &script("1.0.0"));
+    assert_run(&host.with_github(&["update"]), 0, &[]);
+    host.refuse(REPO, "v2.0.0");
+    // The folder knows nothing of what waits.
+    assert_run(&host.with_folder(&["--force", "update"]), 0, &[]);
+    assert_eq!(host.refused(REPO), [true, true]);
+    assert_run(&host.with_github(&["--force", "update"]), 0, &[]);
+    assert_eq!(host.refused(REPO), [false, false]);
 }
 
 #[test]
@@ -1041,6 +1149,8 @@ fn updates_shdeps_itself() {
         let stamp = shdeps::stamp::remote_path(&host.dir.join("state"), "shdeps", "self-update");
         fs::create_dir_all(stamp.parent().unwrap()).unwrap();
         fs::write(&stamp, "9999999999\n").unwrap();
+        // What waits comes from GitHub, so a folder does not settle it.
+        host.refuse("shdeps", "20260303-000000-cccccccc");
         let run = for_installed_shdeps(&host, &[command]);
         assert_run(&run, 0, &["shdeps: using release folder"]);
         assert!(
@@ -1049,6 +1159,7 @@ fn updates_shdeps_itself() {
             run.shown
         );
         assert_eq!(fs::read_to_string(&stamp).unwrap(), "9999999999\n");
+        assert_eq!(host.refused("shdeps"), [true, true]);
         let run = for_installed_shdeps(&host, &["self-update"]);
         assert_run(&run, 0, &[&format!("no update available ({new})")]);
     }
@@ -1058,6 +1169,57 @@ fn updates_shdeps_itself() {
     install_shdeps(&host, new);
     let run = for_installed_shdeps(&host, &["self-update"]);
     assert_run(&run, 0, &[&format!("no update available ({new})")]);
+    assert_eq!(host.refused("shdeps"), [true, true]);
+}
+
+#[test]
+fn shdeps_itself_is_updated_by_the_first_update_after_its_approval() {
+    let host = Host::new("self-santa", "");
+    let (old, new) = ("20260101-000000-aaaaaaaa", "20260202-000000-bbbbbbbb");
+    ship_shdeps(&host, new);
+    install_shdeps(&host, old);
+    host.santa("Blocked (Unknown)\n");
+    let run = |command: &str| {
+        let mut command = host.command(&[command]);
+        command.env("SHDEPS_DIR", host.dir.join("share/shdeps"));
+        host.on_github(SHDEPS, &mut command)
+    };
+
+    // Only a Mac has Santa.
+    if cfg!(target_os = "macos") {
+        // This command always tries and leaves nothing behind.
+        let refused = format!("this system refused to start shdeps {new}");
+        assert_run(&run("self-update"), 1, &[&refused]);
+        assert_eq!(host.refused("shdeps"), [false, false]);
+
+        let waits = format!("shdeps {new} waits for your approval in Santa");
+        assert_run(&run("update"), 0, &[&waits]);
+        assert!(host.read("share/shdeps/shdeps").contains(old));
+        // Within an hour an update does not check again by itself.
+        assert!(!run("update").shown.contains(new));
+        assert_eq!(host.refused("shdeps"), [true, true]);
+        host.santa("Allowed by rule\n");
+    }
+    assert_run(&run("update"), 0, &[]);
+    assert!(host.read("share/shdeps/shdeps").contains(new));
+    assert_eq!(host.refused("shdeps"), [false, false]);
+
+    // An approval is one reason to check, which must not fail in silence.
+    host.refuse("shdeps", "20260303-000000-cccccccc");
+    host.write(
+        &format!("folder/{SHDEPS}/releases.json"),
+        format!("[\"{new}\", \"tag\", damaged"),
+    );
+    let failed = "update self-check failed";
+    let shown = run("update").shown;
+    assert_eq!(shown.contains(failed), cfg!(target_os = "macos"), "{shown}");
+    assert!(!run("update").shown.contains(failed));
+
+    // Nor does it concern an installation that no release can replace.
+    host.refuse("shdeps", "20260303-000000-cccccccc");
+    host.write("share/shdeps/.shdeps-install.json", "damaged");
+    assert_run(&run("update"), 0, &[]);
+    assert_eq!(host.refused("shdeps"), [true, true]);
 }
 
 #[test]

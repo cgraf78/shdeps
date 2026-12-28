@@ -73,8 +73,9 @@ updates. That automatic check is TTL-gated by `SHDEPS_SELF_UPDATE_TTL`; use
 `--force` or `SHDEPS_FORCE=1` with `shdeps update` to bypass the self-update
 TTL. If the system refuses to start a new shdeps release, the installed one
 stays in place and the command names the SHA-256 to approve. Approve it, then
-run `shdeps self-update`. A new shdeps release that cannot start on the system
-at all does not replace the installed one either; see
+run `shdeps self-update`. On a Mac with Santa, `shdeps update` notices the
+approval of a release that it met before by itself, whatever the TTL. A new shdeps release that cannot start
+on the system at all does not replace the installed one either; see
 [`github` installs](#github--automatic-github-install).
 
 To update a machine without internet access, see
@@ -339,8 +340,20 @@ command stays.
 On a Mac with Santa, starting a refused binary opens the approval dialog. An
 update in a terminal does that. A run without a terminal asks `santactl` first
 and does not start a new release that Santa refuses, so this check opens no
-dialog while nobody watches. Such runs try a refused release again after six
-hours, because each attempt downloads it.
+dialog while nobody watches.
+
+A binary that Santa refuses is kept in the state directory, only for its owner
+and not executable. Every later run without a terminal asks `santactl` about it
+again, without a download or a start. Once Santa allows it, that run downloads,
+verifies, starts, and installs the release as usual, so after an approval there
+is nothing left to do:
+
+```text
+keeping 1.4.0; v1.5.0 waits: approve it in the Santa window (SHA-256 …); the next update installs it by itself
+```
+
+Without a clear answer, a run without a terminal tries a refused release again
+after six hours, because each attempt downloads it.
 
 The same check protects the installed command from a release that cannot start
 on this system at all: one built for another architecture, one that the system
@@ -352,8 +365,8 @@ failed, and the other dependencies are updated as usual:
 keeping 1.4.0; v1.5.0 cannot start on this system: /lib64/libc.so.6: version `GLIBC_2.39' not found
 ```
 
-As after a refusal, a change from another method fails instead, and runs without
-a terminal try such a release again after six hours. If the installed program
+As after a refusal, a change from another method fails instead. Runs without a
+terminal try such a release again after six hours. If the installed program
 fails to start in the same way, it is replaced as before; a launcher in front of
 an archive may set up what both need. If the program starts only after its
 `post()` hook has changed it, for example its loader, delete the installed

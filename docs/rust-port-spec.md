@@ -200,7 +200,9 @@ install target. This check MUST be TTL-gated by
 `SHDEPS_SELF_UPDATE_TTL` (default: 3600 seconds), MUST stamp attempts rather
 than only successful updates, and MUST treat failures as non-fatal so a
 transient GitHub outage cannot block dependency updates. `--force`,
-`SHDEPS_FORCE=1`, and reinstall mode MUST bypass the self-update TTL. Explicit
+`SHDEPS_FORCE=1`, and reinstall mode MUST bypass the self-update TTL. So does,
+once, the user's approval of a shdeps release that the system refused before (see
+[Stamp And Link State](#stamp-and-link-state)). Explicit
 `shdeps self-update` remains the immediate primitive and is not TTL-gated.
 
 Current source-checkout behavior:
@@ -745,14 +747,27 @@ $SHDEPS_STATE_DIR/<name>.*.stamp
 ```
 
 Releases that did not start (tag, SHA-256 of the refused executable, epoch
-seconds; removed after the next successful release install). A fourth line holds
+seconds; removed once the newest release is installed). A fourth line holds
 the reason for a release that cannot start on this system at all, and then the
-second line is `-`. Runs without a terminal do not try the same tag again for six
-hours. Not a TTL stamp despite its name:
+second line is `-`. Not a TTL stamp despite its name:
 
 ```text
 $SHDEPS_STATE_DIR/<name>.refused.stamp
 ```
+
+The refused executable itself, only where Santa answers questions about it:
+
+```text
+$SHDEPS_STATE_DIR/<name>.refused-program.stamp
+```
+
+- It MUST have mode 0600 and MUST NOT be started or installed. It is there to ask
+  about, after its SHA-256 was compared with the record.
+- Runs without a terminal MUST ask about it instead of downloading the same tag
+  again. Once it is allowed, the release is downloaded, verified, tried, and
+  installed like any other.
+- Without this file, or without a clear answer, runs without a terminal do not try
+  the same tag again for six hours.
 
 Revision stamps:
 

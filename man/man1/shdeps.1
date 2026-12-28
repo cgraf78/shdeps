@@ -400,8 +400,11 @@ A program that starts and then fails is installed.
 Runs without a terminal ask
 .B santactl
 first, where Santa is installed, and do not start what it refuses, since that
-start opens its approval dialog. They
-try a refused or unstartable release again after six hours. First installations
+start opens its approval dialog. What it refuses is kept in the state directory.
+Each later run without a terminal asks about it again and installs the release
+once it is allowed.
+Without a clear answer, they try a refused release again after six hours, as they
+do with an unstartable one. First installations
 and
 .B \-\-reinstall
 skip this check.

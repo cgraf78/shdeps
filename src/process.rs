@@ -82,6 +82,17 @@ pub enum Launch {
     Impossible(StartFailure),
 }
 
+/// What the host's security software says about starting a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// It would let the program start.
+    Allows,
+    /// It would refuse to start it.
+    Refuses,
+    /// Nobody could be asked, or the answer is not clear.
+    Silent,
+}
+
 /// Subprocess abstraction for deterministic tests.
 ///
 /// The production implementation uses the real host. Tests use a fake runner
@@ -110,11 +121,10 @@ pub trait Runner {
         Ok(Launch::Allowed)
     }
 
-    /// Returns whether the host's security software already says that it would
-    /// refuse to start `program`. Asking starts nothing and shows the user
-    /// nothing. `false` also means that nobody could be asked or answered.
-    fn refuses(&self, _program: &Path) -> bool {
-        false
+    /// Asks the host's security software whether it would let `program` start.
+    /// Asking starts nothing and shows the user nothing.
+    fn verdict(&self, _program: &Path) -> Verdict {
+        Verdict::Silent
     }
 
     /// Returns whether a user can react to this run (see
@@ -167,8 +177,10 @@ impl Runner for Process {
         launch(program, args, timeout)
     }
 
-    fn refuses(&self, program: &Path) -> bool {
-        santa_tool().is_some_and(|tool| santa_refuses(&tool, program, SANTA_TIMEOUT))
+    fn verdict(&self, program: &Path) -> Verdict {
+        santa_tool().map_or(Verdict::Silent, |tool| {
+            santa_verdict(&tool, program, SANTA_TIMEOUT)
+        })
     }
 
     fn attended(&self) -> bool {
@@ -508,18 +520,26 @@ fn santa_tool() -> Option<PathBuf> {
         .filter(|tool| executable_path(tool))
 }
 
-/// Whether Santa's `tool` clearly expects to block `program`. Only what it says
-/// within `timeout` counts: one that hangs, fails, or says something new before
-/// that gives no answer.
-fn santa_refuses(tool: &Path, program: &Path, timeout: Duration) -> bool {
+/// What Santa's `tool` expects to happen to `program`. Only what it says within
+/// `timeout` counts: one that hangs, fails, or says something new before that
+/// gives no answer.
+fn santa_verdict(tool: &Path, program: &Path, timeout: Duration) -> Verdict {
     let (Some(tool), Some(program)) = (tool.to_str(), program.to_str()) else {
-        return false;
+        return Verdict::Silent;
     };
     let args = ["fileinfo", "--key", "Expected Decision", program];
-    run(tool, &args, Some(timeout)).is_ok_and(|output| {
-        let decision = output.stdout.trim_start();
-        decision.starts_with("Blocked") || decision.starts_with("Blocklist")
-    })
+    let Ok(output) = run(tool, &args, Some(timeout)) else {
+        return Verdict::Silent;
+    };
+    let decision = output.stdout.trim_start();
+    let starts = |words: [&str; 2]| words.iter().any(|word| decision.starts_with(word));
+    if starts(["Blocked", "Blocklist"]) {
+        Verdict::Refuses
+    } else if starts(["Allowed", "Allowlist"]) {
+        Verdict::Allows
+    } else {
+        Verdict::Silent
+    }
 }
 
 fn launch(program: &Path, args: &[&str], timeout: Duration) -> io::Result<Launch> {
@@ -1736,40 +1756,46 @@ printf %s "$pid"; exit 1"#;
     }
 
     #[test]
-    fn only_a_clear_answer_of_santa_is_a_refusal() {
+    fn only_a_clear_answer_of_santa_counts() {
+        use super::Verdict::{Allows, Refuses, Silent};
+
         let dir = crate::test_support::temp_dir("santa-answer");
         let tool = dir.join("santactl");
         let program = Path::new("/some where/new tool");
         let long = Duration::from_secs(60);
         for (script, expected) in [
-            ("echo 'Blocked (Unknown)'", true),
-            ("echo 'Blocklist'", true),
-            ("echo 'Allowed (Binary)'", false),
-            ("echo 'Allowlist'", false),
-            ("echo 'Not blocked'", false),
-            ("echo 'Unknown'", false),
-            ("exit 1", false),
+            ("echo 'Blocked (Unknown)'", Refuses),
+            ("echo 'Blocklist'", Refuses),
+            ("echo 'Allowed by rule'", Allows),
+            ("echo 'Allowlist'", Allows),
+            ("echo 'Not blocked'", Silent),
+            ("echo 'Unknown'", Silent),
+            ("echo 'Analyzing'", Silent),
+            ("echo", Silent),
+            ("exit 1", Silent),
             // The question is about this file, whatever its name.
             (
                 "[ \"$*\" = 'fileinfo --key Expected Decision /some where/new tool' ] && [ $# = 4 ] && echo Blocked",
-                true,
+                Refuses,
             ),
         ] {
             crate::test_support::write_executable(&tool, format!("#!/bin/sh\n{script}\n"));
             assert_eq!(
-                super::santa_refuses(&tool, program, long),
+                super::santa_verdict(&tool, program, long),
                 expected,
                 "{script}"
             );
         }
-        assert!(!super::santa_refuses(&dir.join("missing"), program, long));
+        assert_eq!(
+            super::santa_verdict(&dir.join("missing"), program, long),
+            Silent
+        );
         // The limit is what ends this one: its answer would come later.
         crate::test_support::write_executable(&tool, "#!/bin/sh\nsleep 5\necho Blocked\n");
-        assert!(!super::santa_refuses(
-            &tool,
-            program,
-            Duration::from_millis(50)
-        ));
+        assert_eq!(
+            super::santa_verdict(&tool, program, Duration::from_millis(50)),
+            Silent
+        );
     }
 
     #[test]
