@@ -501,13 +501,17 @@ _release_cleanup_unpushed_tag() {
 
 _release_cut_usage() {
   cat >&2 <<EOF
-usage: scripts/release.sh [--push] [--dry-run]
+usage: scripts/release.sh [--push] [--dry-run] [--untested REASON]
 
 Create the UTC commit-timestamp/hash release tag for the current main commit.
+The commit needs a green Tests run on main; after a rerun its newest attempt
+counts.
 
 Options:
-  --push     push main and the generated tag to origin
-  --dry-run  validate and print the tag/actions without creating anything
+  --push             push main and the generated tag to origin
+  --dry-run          validate and print the tag/actions without creating anything
+  --untested REASON  emergency only, with --push: release without that green run
+                     and leave REASON as a public comment on the commit
 EOF
 }
 
@@ -639,9 +643,80 @@ release_remote_ref_matches() {
   [[ "$actual" == "$expected" ]]
 }
 
+# Prove by the runs of the `Tests` workflow on BRANCH that COMMIT may be
+# released. Prints why not, for the caller to report, and returns 1; also names
+# a green run that needed a rerun. Asks once and never waits: a run in progress
+# is an answer, too.
+_release_tests_verdict() {
+  local commit=$1 branch=$2 rows status sha attempt state conclusion url
+  local green=0 rerunning=0 waiting='' reruns=''
+
+  command -v gh >/dev/null 2>&1 || {
+    printf 'cannot see the Tests runs without the GitHub CLI (gh)\n'
+    return 1
+  }
+  # Runs of pull requests test another tree, also when a fork calls its branch
+  # like ours. A run started by hand counts: Dependabot's merges start none.
+  # Read every page: runs of other workflows can push a red one off the first.
+  if rows=$(release_bounded_command gh api --method GET --paginate \
+    "repos/$RELEASE_REPO/actions/runs" \
+    -f head_sha="$commit" -f branch="$branch" -F per_page=100 --jq '
+      .workflow_runs[]
+      | select(.name == "Tests")
+      | select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch")
+      | [.head_sha, .run_attempt, .status, (.conclusion // "none"), .html_url]
+      | @tsv'); then
+    status=0
+  else
+    status=$?
+  fi
+  if ((status == 124)); then
+    printf 'GitHub did not answer in time when asked for the Tests runs of %s; try again later\n' "$commit"
+    return 1
+  elif ((status)); then
+    printf 'cannot read the Tests runs of %s from GitHub (gh exit %s)\n' "$commit" "$status"
+    return 1
+  fi
+
+  while IFS=$'\t' read -r sha attempt state conclusion url; do
+    [[ "$sha" == "$commit" ]] || continue
+    case "$state/$conclusion" in
+      # A result is that of the newest attempt of every job. infra-retry reruns
+      # on purpose when a download or a runner fails, so a rerun may be green.
+      completed/success)
+        green=1
+        [[ "$attempt" == 1 ]] || reruns+="Tests are green on $branch after a rerun (attempt $attempt): $url"$'\n'
+        ;;
+      # A newer push or a person stopped it; it says nothing about the commit.
+      completed/cancelled | completed/skipped | completed/neutral | completed/stale) ;;
+      completed/*)
+        printf 'Tests ended with %s on %s: %s\n' "$conclusion" "$branch" "$url"
+        return 1
+        ;;
+      *)
+        waiting=$url
+        # Its earlier result may have been red, so no other run stands in for it.
+        [[ "$attempt" == 1 ]] || rerunning=1
+        ;;
+    esac
+  done <<<"$rows"
+
+  if ((green && ! rerunning)); then
+    printf '%s' "$reruns"
+    return 0
+  fi
+  if [[ -n "$waiting" ]]; then
+    printf 'Tests have not finished on %s: %s\n' "$branch" "$waiting"
+  else
+    printf 'no finished Tests run on %s for %s; start the Tests workflow on %s and wait until it is green\n' \
+      "$branch" "$commit" "$branch"
+  fi
+  return 1
+}
+
 # Cut (and optionally publish) the release tag for the current HEAD.
 release_cut() {
-  local push=0 dry_run=0
+  local push=0 dry_run=0 untested='' verdict
   local remote branch remote_ref head_commit remote_commit tag tag_type tagged_commit
   local worktree_status remote_tag_status gh_error push_status tag_exists=0
 
@@ -649,6 +724,13 @@ release_cut() {
     case "$1" in
       --push) push=1 ;;
       --dry-run) dry_run=1 ;;
+      --untested)
+        if [[ "${2:-}" != *[![:space:]]* || "$2" == -* ]]; then
+          release_die "--untested needs a reason" || return 2
+        fi
+        untested=$2
+        shift
+        ;;
       -h | --help)
         _release_cut_usage
         return 0
@@ -660,6 +742,11 @@ release_cut() {
     esac
     shift
   done
+
+  # Only a push has a place for the reason that others can see.
+  if [[ -n "$untested" && "$push" == 0 ]]; then
+    release_die "--untested needs --push" || return 2
+  fi
 
   remote=$(release_env_get RELEASE_REMOTE)
   [[ -n "$remote" ]] || remote=origin
@@ -752,8 +839,18 @@ release_cut() {
     rm -f "$gh_error"
   fi
 
+  if verdict=$(_release_tests_verdict "$head_commit" "$branch"); then
+    untested=''
+    [[ -z "$verdict" ]] || printf 'release: %s\n' "$verdict"
+  elif [[ -z "$untested" ]]; then
+    release_die "$verdict"
+    return 1
+  fi
+
   if [[ "$dry_run" == 1 ]]; then
     printf 'release: tag %s\n' "$tag"
+    [[ -z "$untested" ]] ||
+      printf 'release: would release untested (%s) and comment on the commit\n' "$verdict"
     if [[ "$tag_exists" == 1 ]]; then
       printf 'release: local tag %s already exists at HEAD\n' "$tag"
     else
@@ -763,6 +860,21 @@ release_cut() {
       printf 'release: would push %s and refs/tags/%s to %s\n' "$branch" "$tag" "$remote"
     fi
     return 0
+  fi
+
+  # The reason comes first: without that trace there is no untested release.
+  if [[ -n "$untested" ]]; then
+    release_bounded_command gh api --method POST --silent \
+      "repos/$RELEASE_REPO/commits/$head_commit/comments" \
+      -f body="Release \`$tag\` is being cut without a green \`Tests\` run.
+
+Reason: $untested
+
+Check: $verdict" || {
+        release_die "GitHub did not confirm the comment with the reason; not releasing (look whether it is on $head_commit)"
+        return 1
+      }
+    printf 'release: WARNING: releasing untested: %s\n' "$verdict" >&2
   fi
 
   # Use a lightweight tag on purpose. Release identity embeds the target commit
