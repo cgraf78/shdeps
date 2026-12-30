@@ -7530,6 +7530,56 @@ version() { printf 'saw-pkg\n'; }
     }
 
     #[test]
+    fn update_github_release_requires_checksum_before_downloading_asset() {
+        let mut fixture = Fixture::new("release-checksum-required")
+            .with_env_var("SHDEPS_REQUIRE_RELEASE_CHECKSUM", "1");
+        fixture.write_lib();
+        fixture.client = FakeClient::default().with(
+            "https://api.github.com/repos/owner/tool/releases?per_page=100",
+            br#"[{
+                "tag_name":"v1.2.3",
+                "draft":false,
+                "prerelease":false,
+                "assets":[
+                    {
+                        "name":"tool-linux-x86_64",
+                        "browser_download_url":"https://github.com/owner/tool/releases/download/v1.2.3/tool-linux-x86_64"
+                    },
+                    {
+                        "name":"tool-linux-aarch64.sha256",
+                        "browser_download_url":"https://github.com/owner/tool/releases/download/v1.2.3/tool-linux-aarch64.sha256"
+                    }
+                ]
+            }]"#
+                .to_vec(),
+        );
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+        let runner = FakeRunner::default().with_success("uname", ["-m"], "x86_64\n");
+
+        let summary = run(
+            &[parse_entry("owner/tool|github:release|tool|-|-", None)],
+            &manifest::Manifest::default(),
+            &fixture.context(&manifest_path, &runner, "apt"),
+            Options::default(),
+        )
+        .unwrap();
+
+        assert!(summary.has_errors());
+        assert!(summary.items[0].detail.contains("no published checksum"));
+        assert!(!fixture.roots.bin_dir.join("tool").exists());
+        let urls: Vec<String> = fixture
+            .client
+            .requests()
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect();
+        assert_eq!(
+            urls,
+            ["https://api.github.com/repos/owner/tool/releases?per_page=100"]
+        );
+    }
+
+    #[test]
     fn update_github_release_verifies_sibling_sha256_checksum_when_published() {
         // When the release publishes a `<asset>.sha256` sibling, the
         // installer must fetch it and verify the downloaded binary before

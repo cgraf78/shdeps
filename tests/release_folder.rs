@@ -575,6 +575,55 @@ fn the_checksum_of_the_release_itself_still_counts() {
 }
 
 #[test]
+fn requiring_a_checksum_rejects_new_unverified_assets_but_keeps_the_current_install() {
+    let host = Host::new("required-checksum", "owner/tool github:release tool\n");
+    let strict = || {
+        host.run(
+            host.command(&["update"])
+                .env("SHDEPS_RELEASE_DIR", host.dir.join("folder"))
+                .env("SHDEPS_REQUIRE_RELEASE_CHECKSUM", "1"),
+        )
+    };
+    host.release(REPO, "v1.0.0", &script("1.0.0"));
+    assert_run(&strict(), 1, &["no published checksum"]);
+    assert_eq!(host.row(), "none");
+    assert!(!host.dir.join("bin/tool").exists());
+
+    // An explicit 0 retains the old best-effort behavior.
+    let default = host.run(
+        host.command(&["update"])
+            .env("SHDEPS_RELEASE_DIR", host.dir.join("folder"))
+            .env("SHDEPS_REQUIRE_RELEASE_CHECKSUM", "0"),
+    );
+    assert_run(&default, 0, &[]);
+    let installed = host.dir.join("bin/tool");
+    let old_inode = fs::metadata(&installed).unwrap().ino();
+    assert_run(&strict(), 0, &[]);
+    assert_eq!(fs::metadata(&installed).unwrap().ino(), old_inode);
+
+    host.release(REPO, "v2.0.0", &script("2.0.0"));
+    assert_run(&strict(), 1, &["no published checksum"]);
+    assert_eq!(host.installed("tool"), "tool 1.0.0");
+    assert_eq!(fs::metadata(&installed).unwrap().ino(), old_inode);
+
+    let name = asset("tool");
+    let sum = format!("{name}.sha256");
+    let place = format!("{REPO}/v2.0.0/{sum}");
+    host.metadata(REPO, "v2.0.0", &[&name, &sum]);
+    host.ship(&place, format!("{}  {name}\n", "0".repeat(64)).as_bytes());
+    assert_run(&strict(), 1, &["checksum mismatch"]);
+    assert_eq!(fs::metadata(&installed).unwrap().ino(), old_inode);
+
+    let archive = fs::read(host.dir.join(format!("folder/{REPO}/v2.0.0/{name}"))).unwrap();
+    host.ship(
+        &place,
+        format!("{}  {name}\n", sha256_hex(&archive)).as_bytes(),
+    );
+    assert_run(&strict(), 0, &[]);
+    assert_eq!(host.installed("tool"), "tool 2.0.0");
+}
+
+#[test]
 fn an_older_folder_does_not_take_a_version_back() {
     let host = Host::new("older", "owner/tool github:release tool\n");
     host.release(REPO, "v0.48.0", &script("0.48.0"));
@@ -1073,6 +1122,38 @@ fn a_hook_installs_from_the_folder_too() {
         1,
         &["does not match SHA256SUMS"],
     );
+}
+
+#[test]
+fn a_custom_hook_can_require_a_published_checksum_for_its_release() {
+    let host = Host::new("hook-required-checksum", "tool custom tool\n");
+    host.write(
+        "conf/hooks.d/tool.sh",
+        "exists() { return 1; }\ninstall() { SHDEPS_REQUIRE_RELEASE_CHECKSUM=1 shdeps_github_release_install tool tool owner/tool; }\n",
+    );
+    symlink(
+        env!("CARGO_BIN_EXE_shdeps"),
+        host.dir.join("fakebin/shdeps"),
+    )
+    .unwrap();
+    host.release(REPO, "v1.0.0", &script("1.0.0"));
+    assert_run(
+        &host.with_folder(&["update"]),
+        1,
+        &["no published checksum"],
+    );
+    assert!(!host.dir.join("bin/tool").exists());
+
+    let name = asset("tool");
+    let sum = format!("{name}.sha256");
+    let archive = fs::read(host.dir.join(format!("folder/{REPO}/v1.0.0/{name}"))).unwrap();
+    host.ship(
+        &format!("{REPO}/v1.0.0/{sum}"),
+        format!("{}  {name}\n", sha256_hex(&archive)).as_bytes(),
+    );
+    host.metadata(REPO, "v1.0.0", &[&name, &sum]);
+    assert_run(&host.with_folder(&["update"]), 0, &[]);
+    assert_eq!(host.installed("tool"), "tool 1.0.0");
 }
 
 const SHDEPS: &str = "cgraf78/shdeps";

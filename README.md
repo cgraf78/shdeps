@@ -202,6 +202,7 @@ that recorded owner and same-name updates refresh stale rows.
 | `SHDEPS_CHECKOUT_LOCK_TIMEOUT_SECS` | `1800`                                   | Max seconds a `github:repo` mutation waits for the shared installer/Shdeps checkout lock. Values use the strict v1 grammar: a nonnegative decimal integer of at most 9 digits.          |
 | `SHDEPS_GITHUB_TOKEN_FILE` | unset                                         | File whose first line is a GitHub token, used when `GH_TOKEN` and `GITHUB_TOKEN` are unset |
 | `SHDEPS_RELEASE_DIR` | unset                                               | Folder that replaces GitHub for all releases; see [Installing without internet access](#installing-without-internet-access) |
+| `SHDEPS_REQUIRE_RELEASE_CHECKSUM` | unset                                    | Set to `1` to require a published checksum for any newly installed GitHub release asset |
 
 ### Installing without internet access
 
@@ -529,6 +530,16 @@ An upstream release with no host-compatible asset keeps an already-owned,
 usable release command with an update-pending warning and retries on the next
 update. Fresh installations and `--reinstall` require a compatible asset and
 fail if it is unavailable. Download and checksum failures remain errors.
+
+By default, releases without published checksums remain installable. Set
+`SHDEPS_REQUIRE_RELEASE_CHECKSUM=1` to require a published checksum for the
+selected asset before downloading it. This applies to GitHub release installs,
+including `shdeps_github_release_install` in custom hooks and offline release
+folders. An existing current installation does not need to be downloaded again
+when this setting is enabled. Callers that must require the behavior on older
+Shdeps installations can first probe
+`shdeps __api capability release-required-checksum-v1` (exit status 0 when
+supported).
 
 A release metadata check that fails (an exhausted API quota or a GitHub outage)
 keeps a usable installed command and retries on the next update, but reports it

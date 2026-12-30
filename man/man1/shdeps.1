@@ -771,6 +771,12 @@ release, for machines without internet access.
 Default: unset.
 See
 .BR "RELEASE FOLDER" .
+.TP
+.B SHDEPS_REQUIRE_RELEASE_CHECKSUM
+Set to 1 to require a published checksum for each newly installed GitHub
+release asset, including custom-hook release installs and offline release
+folders. An already-current installation does not require another download.
+Default: unset (releases without checksums may be installed).
 .SH EXIT STATUS
 .TP
 .B 0
