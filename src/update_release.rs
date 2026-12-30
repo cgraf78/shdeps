@@ -731,6 +731,22 @@ pub(crate) fn install_request(
         return Ok(failed("no matching release asset"));
     };
     cancellation::check()?;
+    // An orchestrator can require a publisher's checksum for every newly
+    // installed artifact. The native selector already binds its checksum
+    // candidates to the actual host-compatible asset; enforce this before
+    // downloading, testing, or publishing any bytes. Current-version fast
+    // paths above require no download and are intentionally unaffected.
+    if context
+        .env_vars
+        .get("SHDEPS_REQUIRE_RELEASE_CHECKSUM")
+        .is_some_and(|value| value == "1")
+        && selection.checksum_assets.is_empty()
+    {
+        return Ok(failed(&format!(
+            "{}: no published checksum for release asset {}",
+            selection.tag, selection.asset_name
+        )));
+    }
     let Some(asset_kind) = crate::release_asset::install_kind(&selection.url) else {
         return Ok(failed("release asset type is not implemented yet"));
     };
@@ -854,9 +870,9 @@ pub(crate) fn install_request(
     // expected digest before letting the binary touch the install dir.
     // Verification binds to the asset filename so a multi-asset release cannot
     // accidentally accept a digest computed for a different platform's binary.
-    // When no checksum asset exists, installation continues unverified — many
-    // older third-party releases do not ship one and breaking those installs
-    // would be a regression.
+    // When no checksum asset exists, the default permits installation — many
+    // older third-party releases do not ship one. Strict mode rejects this
+    // case before the asset download.
     // The shdeps self-update path (`release_stage`) uses a stricter
     // contract that requires the checksum and rejects on download failure;
     // the third-party path here intentionally diverges in failure mode.

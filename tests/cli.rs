@@ -552,6 +552,12 @@ fn read_only_api_outputs_machine_clean_lines() {
     assert_eq!(text(&symlink_launcher.stdout), "");
     assert_eq!(text(&symlink_launcher.stderr), "");
 
+    let checksum =
+        run(&mut fixture.command(["__api", "capability", "release-required-checksum-v1"]));
+    assert_success(&checksum);
+    assert_eq!(text(&checksum.stdout), "");
+    assert_eq!(text(&checksum.stderr), "");
+
     let cancellation =
         run(&mut fixture.command(["__api", "capability", "owned-subprocess-cancellation-v1"]));
     assert_eq!(

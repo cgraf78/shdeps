@@ -440,6 +440,7 @@ Runtime environment variables:
 | `GH_TOKEN` | unset | Preferred GitHub auth token for runtime GitHub API and asset calls |
 | `GITHUB_TOKEN` | unset | GitHub auth token fallback for runtime GitHub API and asset calls |
 | `SHDEPS_RELEASE_DIR` | unset | Absolute path of a local folder that replaces GitHub for all releases; see [Release folder](#release-folder) |
+| `SHDEPS_REQUIRE_RELEASE_CHECKSUM` | unset | With value `1`, newly installed GitHub release assets MUST have a published checksum |
 | `SHDEPS_GITHUB_TOKEN_FILE` | unset | File whose first line is the GitHub auth token when neither variable is set |
 
 Dynamic repo override:
@@ -968,6 +969,12 @@ Behavior:
 - Matching considers OS, architecture, libc on Linux, command name, and common
   naming conventions.
 - Metadata assets such as checksums/signatures are skipped as install assets.
+- With `SHDEPS_REQUIRE_RELEASE_CHECKSUM=1`, after selecting a release asset,
+  fail before downloading or publishing it if the selected asset has no
+  recognized published checksum candidate. Existing checksum verification
+  MUST succeed before publication. This applies to the custom-hook API and
+  release folders as well as ordinary installs. An installation already
+  found current does not require another download.
 - Archives supported by current behavior include tar gzip/xz/bzip2/zstd, tgz,
   tzst, zip, compressed singles, and raw binaries.
 - Current Bash delegates archive extraction to `tar`/`unzip` and does not
@@ -1629,8 +1636,11 @@ functions and hook preludes:
   any future binary.
 - `capability <name>` — returns a machine-clean predicate status for one
   orchestrator-facing behavioral contract without tying callers to a release
-  tag. `owned-subprocess-cancellation-v1` guarantees that a parent signal is
-  not acknowledged until Shdeps has sent TERM, applied bounded KILL escalation,
+  tag. `release-required-checksum-v1` guarantees that setting
+  `SHDEPS_REQUIRE_RELEASE_CHECKSUM=1` requires a published checksum on new
+  GitHub release asset installs. `owned-subprocess-cancellation-v1` guarantees
+  that a parent signal is not acknowledged until Shdeps has sent TERM, applied
+  bounded KILL escalation,
   drained output, and reaped each synchronously owned subprocess. Inherited
   terminal-using children retain the caller's session but run in an owned
   process group, temporarily receiving the controlling terminal foreground
