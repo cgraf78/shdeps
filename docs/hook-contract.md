@@ -15,7 +15,9 @@ and `go` deps, hooks go in a nested path mirroring the `name` — e.g.
 - `install(name)` — **required for `custom`**. Called when `exists` returns 1.
 - `version(name)` — return version string.
 - `post(name)` — post-install setup. Runs after any change; a failed post
-  stays pending and is retried on the next update.
+  stays pending and is retried on the next update. After a failed package
+  install, an owed post waits for the update that finds or installs the
+  package, or that sees that it is no longer offered.
 - `uninstall(name)` — **optional**. Called by `shdeps prune` when removing
   an orphaned dep (any method). For custom deps, this is the only cleanup.
   For other methods, runs before the built-in cleanup — use it to reverse

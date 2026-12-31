@@ -1200,6 +1200,19 @@ where
                 }
             }
 
+            // A failed install leaves the post hook owed. It configures an installed
+            // package, so it waits for the update that finds or installs that, not
+            // for one that fails again or could not try. A package that this host
+            // does not offer is no such case: its hook would wait forever. Custom
+            // hooks that run later in this update can still ask for the post.
+            let missing = summary
+                .items
+                .iter()
+                .filter(|item| item.failed || item.reason == ItemReason::PackageSudoUnavailable)
+                .map(|item| item.name.as_str())
+                .collect::<BTreeSet<_>>();
+            changed.retain(|name| !missing.contains(name.as_str()));
+
             if !queued.is_empty() {
                 package_clean = false;
             }
@@ -1395,7 +1408,8 @@ where
     // A nested update never posts an obligation its outer run owns, even for
     // a dependency it changed again itself (for example under
     // `SHDEPS_REINSTALL`): the outer run posts it after this nested run
-    // returns, and posting here would re-run the hook that started this
+    // returns (the next update does, if the outer run failed to install the
+    // package), and posting here would re-run the hook that started this
     // nested update, recursively.
     changed.retain(|name| hook_txn.owns(name));
 
@@ -6357,6 +6371,155 @@ post() { printf 'post\n' > "$SHDEPS_STATE_DIR/jq-post"; }
         assert_eq!(summary.items[0].status, super::ItemStatus::Changed);
         assert_eq!(summary.items[1].status, super::ItemStatus::Failed);
         assert_eq!(summary.failed, ["fd"]);
+    }
+
+    #[test]
+    fn owed_package_post_waits_until_the_package_is_installed() {
+        let fixture = Fixture::new("pkg-owed-post-waits").with_env_var("SHDEPS_QUIET", "1");
+        fixture.write_lib();
+        fixture.write_hook(
+            "jq",
+            "post() { printf 'post\\n' >>\"$SHDEPS_STATE_DIR/post-runs\"; }\n",
+        );
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+        let pending = crate::hooks::pending_post_path(&fixture.roots.state_dir, "jq");
+        let posts = fixture.roots.state_dir.join("post-runs");
+        let entry = parse_entry("jq|pkg|jq|-|-", None);
+        let install_args = ["apt-get", "install", "-y", "jq"];
+        let user = || FakeRunner::default().with_success("id", ["-u"], "1000\n");
+        let apt = || {
+            user()
+                .with_success("sudo", ["-n", "true"], "")
+                .with_success("apt-cache", ["show", "jq"], "Package: jq\n")
+        };
+        let update = |runner: FakeRunner| {
+            run(
+                std::slice::from_ref(&entry),
+                &manifest::read(&manifest_path).unwrap(),
+                &fixture.context(&manifest_path, &runner, "apt"),
+                Options::default(),
+            )
+            .unwrap()
+        };
+
+        for (case, runner, reason) in [
+            (
+                "first failure",
+                apt().with_failure("sudo", install_args),
+                super::ItemReason::InstallFailed,
+            ),
+            (
+                "second failure",
+                apt().with_failure("sudo", install_args),
+                super::ItemReason::InstallFailed,
+            ),
+            (
+                "no sudo",
+                user().with_failure("sudo", ["-n", "true"]),
+                super::ItemReason::PackageSudoUnavailable,
+            ),
+        ] {
+            assert_eq!(update(runner).items[0].reason, reason, "{case}");
+            assert!(!posts.exists(), "{case}: post ran without the package");
+            assert!(pending.is_file(), "{case}: the owed post was dropped");
+        }
+
+        let installed = update(apt().with_success("sudo", install_args, ""));
+        assert!(!installed.has_errors());
+        assert_eq!(fs::read_to_string(&posts).unwrap(), "post\n");
+        assert!(!pending.exists());
+    }
+
+    #[test]
+    fn failed_package_that_is_installed_after_all_gets_its_owed_post() {
+        // A package manager can fail after it installed the package.
+        let fixture = Fixture::new("pkg-owed-post-installed");
+        fixture.write_lib();
+        fixture.write_hook(
+            "jq",
+            "post() { printf 'post\\n' >>\"$SHDEPS_STATE_DIR/post-runs\"; }\n",
+        );
+        crate::hooks::mark_pending_post(&fixture.roots.state_dir, "jq").unwrap();
+        crate::package_proof::write(&fixture.roots.state_dir, "jq", "apt", "jq", "jq").unwrap();
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+        manifest::upsert(&manifest_path, ManifestEntry::new("jq", "pkg", "jq", "")).unwrap();
+
+        let summary = run(
+            &[parse_entry("jq|pkg|jq|-|-", None)],
+            &manifest::read(&manifest_path).unwrap(),
+            &fixture.context(
+                &manifest_path,
+                &FakeRunner::default().with_command("jq"),
+                "apt",
+            ),
+            Options::default(),
+        )
+        .unwrap();
+
+        assert_eq!(summary.items[0].status, super::ItemStatus::Current);
+        assert_eq!(
+            fs::read_to_string(fixture.roots.state_dir.join("post-runs")).unwrap(),
+            "post\n"
+        );
+    }
+
+    #[test]
+    fn owed_post_of_a_package_that_is_not_offered_does_not_wait_forever() {
+        let fixture = Fixture::new("pkg-owed-post-not-offered");
+        fixture.write_lib();
+        fixture.write_hook("jq", "post() { : >\"$SHDEPS_STATE_DIR/jq-post\"; }\n");
+        crate::hooks::mark_pending_post(&fixture.roots.state_dir, "jq").unwrap();
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+
+        let summary = run(
+            &[parse_entry("jq|pkg|jq|-|-", None)],
+            &manifest::Manifest::default(),
+            &fixture.context(&manifest_path, &FakeRunner::default(), "apt"),
+            Options::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            summary.items[0].reason,
+            super::ItemReason::PackageUnavailable
+        );
+        assert!(fixture.roots.state_dir.join("jq-post").exists());
+        assert!(!crate::hooks::pending_post_path(&fixture.roots.state_dir, "jq").exists());
+    }
+
+    #[test]
+    fn hook_can_still_ask_for_the_post_of_a_package_that_failed() {
+        // `shdeps_mark_changed` in this run is a request, not an old obligation.
+        let fixture = Fixture::new("pkg-post-requested");
+        fixture.write_lib();
+        fixture.write_hook("jq", "post() { : >\"$SHDEPS_STATE_DIR/jq-post\"; }\n");
+        fixture.write_hook(
+            "tool",
+            // What `shdeps_mark_changed jq` does.
+            r#"
+exists() { return 1; }
+install() { : >"$SHDEPS_STATE_DIR/.changed-markers/$SHDEPS_UPDATE_TXN_ID/jq"; }
+"#,
+        );
+        crate::hooks::mark_pending_post(&fixture.roots.state_dir, "jq").unwrap();
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+
+        let runner = FakeRunner::default()
+            .with_success("apt-cache", ["show", "jq"], "Package: jq\n")
+            .with_failure("sudo", ["apt-get", "install", "-y", "jq"]);
+        let summary = run(
+            &[
+                parse_entry("jq|pkg|jq|-|-", None),
+                parse_entry("tool|custom|tool|-|-", None),
+            ],
+            &manifest::Manifest::default(),
+            &fixture.context(&manifest_path, &runner, "apt"),
+            Options::default(),
+        )
+        .unwrap();
+
+        assert_eq!(summary.failed, ["jq"]);
+        assert!(fixture.roots.state_dir.join("jq-post").exists());
     }
 
     #[test]

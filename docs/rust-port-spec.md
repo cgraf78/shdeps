@@ -1775,11 +1775,14 @@ Design (deliberately simple):
   the pending marker is acknowledged only after the matching post hook ran,
   declined (exit 2), or was absent. A post that fails or cannot be sourced
   keeps its marker so the next update retries it; each update attempts a
-  pending post at most once. Any other dependency follows prune's ownership
-  rule: with no manifest row (never installed here, or prune already removed
-  it) the marker is acknowledged without running `post(name)`, which would
-  recreate what `uninstall` removed; with a row and an entry that still owns
-  it (its filter does not provably exclude this host, e.g. an unproven
+  pending post at most once. When the package install of a `pkg` dependency
+  fails, or needs sudo that a quiet run cannot get, its marker is kept without
+  running `post(name)`, unless a custom `exists` or `install` hook marks it
+  changed later in the same update. Any other dependency follows prune's
+  ownership rule: with no manifest row (never installed here, or prune already
+  removed it) the marker is acknowledged without running `post(name)`, which
+  would recreate what `uninstall` removed; with a row and an entry that still
+  owns it (its filter does not provably exclude this host, e.g. an unproven
   `host:` mismatch) the marker is kept without running `post(name)` or
   reporting failure; with a row but no owning entry (removed from config or
   provably excluded, not yet pruned) the marker is acknowledged without

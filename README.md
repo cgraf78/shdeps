@@ -631,7 +631,7 @@ Place hook files in `<hooks_dir>/<name>.sh`. For methods whose `name` contains p
 
 **Non-custom dep hooks** (`pkg`, `github`, `github:repo`, `github:release`, `cargo`, `go`, `uv`, `npm`):
 
-- **`post(name)`** — runs after shdeps installs/updates the dep (symlinking, config, etc.). A failed `post()` is retried on the next `shdeps update`.
+- **`post(name)`** — runs after shdeps installs/updates the dep (symlinking, config, etc.). A failed `post()` is retried on the next `shdeps update`. After a failed package install it waits until the package is there or no longer offered.
 
 All [public API functions](#public-api) are available to hook authors. See [examples/hooks.d/example-hook.sh](examples/hooks.d/example-hook.sh).
 
