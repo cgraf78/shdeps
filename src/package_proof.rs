@@ -31,6 +31,18 @@ pub(crate) fn current(
         .is_some_and(|record| record == content(manager, package, command))
 }
 
+/// Returns whether a proof exists that is not for this package and command.
+pub(crate) fn names_another(
+    state_dir: &Path,
+    name: &str,
+    manager: &str,
+    package: &str,
+    command: &str,
+) -> bool {
+    fs::symlink_metadata(path(state_dir, name)).is_ok()
+        && !current(state_dir, name, manager, package, command)
+}
+
 pub(crate) fn write(
     state_dir: &Path,
     name: &str,
@@ -68,7 +80,7 @@ fn content(manager: &str, package: &str, command: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{current, path, remove, write};
+    use super::{current, names_another, path, remove, write};
 
     #[test]
     fn proof_round_trip_binds_manager_package_and_command() {
@@ -78,6 +90,21 @@ mod tests {
 
         assert!(current(&state, "owner/tool", "apt", "tool-package", "tool"));
         assert!(!current(&state, "owner/tool", "apt", "replacement", "tool"));
+        assert!(names_another(
+            &state,
+            "owner/tool",
+            "apt",
+            "replacement",
+            "tool"
+        ));
+        assert!(!names_another(
+            &state,
+            "owner/tool",
+            "apt",
+            "tool-package",
+            "tool"
+        ));
+        assert!(!names_another(&state, "unproven", "apt", "tool", "tool"));
         assert!(path(&state, "owner/tool").is_file());
 
         remove(&state, "owner/tool").unwrap();

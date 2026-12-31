@@ -578,9 +578,45 @@ where
     Ok(report.exit_code())
 }
 
+/// Runs `update` and names every config file it had to leave out.
 fn update_cmd<W, E>(
     args: &[String],
     options: &ParsedOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+    live_progress: bool,
+) -> Result<i32>
+where
+    W: Write,
+    E: Write,
+{
+    let mut unreadable_files = Vec::new();
+    let code = update_readable(
+        args,
+        options,
+        &mut unreadable_files,
+        stdout,
+        stderr,
+        live_progress,
+    );
+    // After everything the update itself says: a parent (dot) takes the reason
+    // of a failed run from the final stderr line. Only the error that ended a
+    // run follows, printed by `main`.
+    for file in &unreadable_files {
+        writeln!(
+            stderr,
+            "warning: {file}; skipped, and nothing it may declare is removed or replaced"
+        )?;
+    }
+    Ok(code?.max(i32::from(!unreadable_files.is_empty())))
+}
+
+/// Updates what the readable config files declare. `unreadable_files` gets the
+/// others, also when the update then fails.
+fn update_readable<W, E>(
+    args: &[String],
+    options: &ParsedOptions,
+    unreadable_files: &mut Vec<config::UnreadableFile>,
     stdout: &mut W,
     stderr: &mut E,
     live_progress: bool,
@@ -606,7 +642,7 @@ where
     let roots = runtime::roots(&ProcessEnv, &options.overrides);
     ensure_bin_dir_on_path(&roots.bin_dir);
 
-    let update_options = UpdateOptions {
+    let mut update_options = UpdateOptions {
         reinstall: runtime::reinstall(&ProcessEnv, &options.overrides),
         force: runtime::force(&ProcessEnv, &options.overrides),
         verbose: options.verbose,
@@ -618,8 +654,11 @@ where
 
     let pkg_mgr = process::detect_package_manager(&Process);
     let env = runtime_env_for_manager(&pkg_mgr);
-    let raw_entries = config::load_dir_for_runtime(&roots.conf_dir, &env)?;
-    let entries = parse_entries(&raw_entries, &pkg_mgr, &env);
+    let config = config::load_dir_for_runtime(&roots.conf_dir, &env)?;
+    *unreadable_files = config.unreadable_files;
+    let partial_config = !unreadable_files.is_empty();
+    update_options.partial_config = partial_config;
+    let entries = parse_entries(&config.entries, &pkg_mgr, &env);
     let manifest_path = manifest::path(&roots.state_dir);
     let env_vars = env_vars(options);
     // Recovery owns method-selection evidence. Hold the update state lock from
@@ -637,15 +676,25 @@ where
             &[],
             announce_mode(),
         );
-        if !options.quiet {
+        if !options.quiet && !partial_config {
             writeln!(stdout, "No dependencies configured.")?;
         }
         return Ok(i32::from(!self_checked));
     }
 
     let hooks = custom_probe(&pkg_mgr, options.quiet, env.platform());
+    // The update leaves these alone, so what they need must not stop it.
+    let without_held = |entries: &[Entry]| {
+        entries
+            .iter()
+            .filter(|entry| {
+                !(partial_config && update::may_be_overridden(entry, &manifest, &roots, &env))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     if let Some(message) = update_prerequisite_error(
-        &entries,
+        &without_held(&entries),
         &env,
         &Process,
         &source,
@@ -679,7 +728,7 @@ where
         let entries =
             resolve_github_entries_with_progress_sink(&entries, &github_inputs, &mut progress)?;
         if let Some(message) = update_prerequisite_error(
-            &entries,
+            &without_held(&entries),
             &env,
             &Process,
             &source,
@@ -759,7 +808,7 @@ where
             )?
         };
         if let Some(message) = update_prerequisite_error(
-            &entries,
+            &without_held(&entries),
             &env,
             &Process,
             &source,
@@ -838,7 +887,12 @@ where
 
     crate::cancellation::check()?;
     let manifest = manifest::read(&manifest_path)?;
-    let orphans = manifest.orphans(&entries, &env);
+    // An unread file may declare what looks orphaned; prune refuses then, too.
+    let orphans = if partial_config {
+        Vec::new()
+    } else {
+        manifest.orphans(&entries, &env)
+    };
     if !orphans.is_empty() && !options.quiet {
         if progress_jsonl {
             let mut progress = JsonlProgress::new(stdout);
@@ -1826,8 +1880,7 @@ where
     // Prune loads config once for the lock-free preview and again under the
     // state lock; both loads apply the same presence rule and resolution.
     let load_config = |manifest: &Manifest| -> Result<Vec<Entry>> {
-        let Some(raw_entries) = config::load_dir_for_runtime_if_present(&roots.conf_dir, &env)?
-        else {
+        let Some(config) = config::load_dir_for_runtime_if_present(&roots.conf_dir, &env)? else {
             // Other commands read a missing config directory as "nothing
             // configured". For prune that orphans every tracked dep, and
             // `-y` (cron, dot) skips the all-orphans guard, so an unmounted
@@ -1848,7 +1901,18 @@ where
             )
             .into());
         };
-        let entries = parse_entries(&raw_entries, &pkg_mgr, &env);
+        // The same goes for a single file: which tracked deps it declares is
+        // recorded nowhere, so none of them can be called orphaned.
+        if let Some(file) = config.unreadable_files.first() {
+            if !manifest.effective_entries().is_empty() {
+                return Err(std::io::Error::other(format!(
+                    "{file}; refusing to prune (restore the file, or remove it to confirm \
+                     that what it declared should go)"
+                ))
+                .into());
+            }
+        }
+        let entries = parse_entries(&config.entries, &pkg_mgr, &env);
         resolve_github_entries(&entries, &roots, Some(manifest), &env, &env_vars, options)
     };
     let hooks = custom_probe(&pkg_mgr, options.quiet, env.platform());
@@ -2075,6 +2139,9 @@ where
     let loaded = config::load_dir_for_runtime_read_only(conf_dir, env)?;
     if let Some(reason) = loaded.unreadable {
         writeln!(stderr, "warning: {reason}; treating as no config")?;
+    }
+    for file in &loaded.unreadable_files {
+        writeln!(stderr, "warning: {file}; skipped")?;
     }
     Ok(loaded.entries)
 }
@@ -2862,7 +2929,7 @@ fn update_counts(summary: &update::Summary, active_count: usize) -> UpdateCounts
         .iter()
         .collect::<std::collections::BTreeSet<_>>()
         .len();
-    let current = (active_count + summary.unconfigured_failures)
+    let current = (active_count + summary.unconfigured_items)
         .saturating_sub(changed + warnings + skipped + failed);
     UpdateCounts {
         changed,
@@ -3717,7 +3784,7 @@ mod tests {
     fn a_failure_outside_the_configuration_does_not_hide_a_current_dependency() {
         let summary = crate::update::Summary {
             failed: vec!["gone".to_owned()],
-            unconfigured_failures: 1,
+            unconfigured_items: 1,
             ..Default::default()
         };
         let counts = super::update_counts(&summary, 1);

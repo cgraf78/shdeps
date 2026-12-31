@@ -180,6 +180,17 @@ Behavior:
   behavior is part of compatibility unless a future spec revision deliberately
   tightens package policy.
 - MUST detect and report orphans after successful install phases.
+- When a config file cannot be read (a link that leads nowhere, EACCES, EIO),
+  MUST update what the other files declare, name the file on stderr after all
+  other output, also in quiet mode, and return `1`. The entries are then only
+  part of the config, so the run MUST NOT report orphans, change the method,
+  command, or package of an installed dep, or drop a pending `post()`. A dep it
+  leaves alone for that reason, or because of an interrupted method change or a
+  conflict over a command, is reported as skipped, and what its declared method
+  needs is not a prerequisite. A dep that is not installed yet MAY be installed
+  as the other files declare it, even if the unread file would exclude or
+  change it. Unusable content (not a regular file, too large, not UTF-8) MUST
+  still stop the update before any dep changes.
 - MUST NOT prune orphaned deps during `update`.
 
 Output:
@@ -375,9 +386,10 @@ Exit codes:
 - `0`: success, no orphans, dry run success, user aborted prompt, or quiet mode
   skipped prompt/action.
 - `1`: guarded all-orphans condition, cleanup runtime error, a failed
-  (or unsourceable) `uninstall()` hook, or a missing or unreadable config
-  directory. An `uninstall()` deferred because it needs sudo and no terminal
-  is available keeps its row but is not a failure.
+  (or unsourceable) `uninstall()` hook, a missing or unreadable config
+  directory, or a config file that cannot be read. An `uninstall()` deferred
+  because it needs sudo and no terminal is available keeps its row but is not a
+  failure.
 - `2`: unknown prune option.
 
 Safety:
@@ -396,6 +408,11 @@ Safety:
   tracked, a missing directory is a clean no-op (exit 0). An existing empty
   directory is the explicit way to declare an empty config. Other commands
   keep treating a missing directory as an empty config.
+- Prune MUST refuse (exit 1), even with `-y` or `--dry-run`, when a config file
+  cannot be read and the manifest tracks deps. Which file declares a dep is
+  recorded nowhere, so any row could belong to that file. Read-only and startup
+  callers use the files they can read; `list` and `check` print one warning
+  line for each other file, and `health` reports it as `unreadable-state`.
 - `--dry-run` MUST NOT remove files or change manifest.
 - Quiet mode without `-y` MUST skip prompt and action.
 - `pkg` deps MUST NOT uninstall system packages.

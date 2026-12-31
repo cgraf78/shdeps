@@ -451,7 +451,6 @@ where
     let public_bin = bin_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| roots.bin_dir.join(cmd));
-    let default_options = Options::default();
     let options = Options {
         // The bridge is used by hook code as an API function, so it must obey
         // the same force/reinstall knobs as a top-level update. Otherwise a
@@ -460,8 +459,7 @@ where
         force: runtime::force(&ProcessEnv, overrides),
         reinstall: runtime::reinstall(&ProcessEnv, overrides),
         verbose: false,
-        now: default_options.now,
-        remote_ttl: default_options.remote_ttl,
+        ..Options::default()
     };
     let env_vars = std::env::vars().collect();
     let request = ReleaseRequest {

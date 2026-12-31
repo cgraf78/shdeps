@@ -6,6 +6,7 @@
 //! `.git`, another uses the raw config spelling, and cleanup logic later looks
 //! in the wrong path.
 
+use std::fmt;
 use std::fs;
 use std::io::{self, Read as _};
 #[cfg(unix)]
@@ -280,11 +281,47 @@ fn dedupe_last_wins(entries: Vec<String>) -> Vec<String> {
 /// about `.git` canonicalization or comment handling.
 ///
 /// This read-only loader (completion names, `shdeps_load` counts during shell
-/// startup) treats a missing or unreadable config directory as no config, so
-/// startup stays silent and fast. Mutating callers use
+/// startup) treats a missing or unreadable config directory as no config, and
+/// passes over a file it cannot read, so startup stays silent and fast.
+/// Mutating callers use
 /// `load_dir_for_runtime`, which fails closed on an unreadable directory.
 pub fn load_dir(conf_dir: &Path) -> Result<Vec<String>> {
-    Ok(load_dir_entries(conf_dir, None)?.or_empty())
+    Ok(load_dir_entries(conf_dir, None)?.or_empty().entries)
+}
+
+/// A config file that exists by name but could not be opened or read: a link
+/// that leads nowhere, or a file this user may not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableFile {
+    /// The file, as listed in the config directory.
+    pub path: PathBuf,
+    /// Why it could not be read.
+    pub error: String,
+}
+
+impl fmt::Display for UnreadableFile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "cannot read config file {}: {}",
+            self.path.display(),
+            self.error
+        )
+    }
+}
+
+/// Config loaded for a mutating command.
+///
+/// With `unreadable_files`, `entries` is only part of what is configured: a
+/// name missing from it may still be declared, and one present in it may be
+/// declared differently. Callers must not remove or replace an install on the
+/// strength of such a config.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Config {
+    /// Entries of every file that could be read.
+    pub entries: Vec<String>,
+    /// Files that could not, in load order.
+    pub unreadable_files: Vec<UnreadableFile>,
 }
 
 /// Loads config while selecting one active declaration from filtered duplicates.
@@ -298,13 +335,11 @@ pub fn load_dir(conf_dir: &Path) -> Result<Vec<String>> {
 /// This is the loader for mutating commands (`update`): a missing directory
 /// is an empty config (a fresh machine before dotfiles land), but a directory
 /// that exists and cannot be read (EACCES, EIO, ENOTDIR) is an error, never an
-/// empty config that would make state-changing work act on nothing.
-pub fn load_dir_for_runtime(conf_dir: &Path, env: &RuntimeEnv) -> Result<Vec<String>> {
-    match load_dir_entries(conf_dir, Some(env))? {
-        DirState::Missing => Ok(Vec::new()),
-        DirState::Unreadable(error) => Err(unreadable(conf_dir, error)),
-        DirState::Present(entries) => Ok(entries),
-    }
+/// empty config that would make state-changing work act on nothing. A single
+/// file that cannot be read is reported in the result instead, so one missing
+/// file does not keep every other tool from its updates.
+pub fn load_dir_for_runtime(conf_dir: &Path, env: &RuntimeEnv) -> Result<Config> {
+    Ok(load_dir_for_runtime_if_present(conf_dir, env)?.unwrap_or_default())
 }
 
 /// Like `load_dir_for_runtime`, but returns `None` when the config directory
@@ -316,21 +351,23 @@ pub fn load_dir_for_runtime(conf_dir: &Path, env: &RuntimeEnv) -> Result<Vec<Str
 pub fn load_dir_for_runtime_if_present(
     conf_dir: &Path,
     env: &RuntimeEnv,
-) -> Result<Option<Vec<String>>> {
+) -> Result<Option<Config>> {
     match load_dir_entries(conf_dir, Some(env))? {
         DirState::Missing => Ok(None),
         DirState::Unreadable(error) => Err(unreadable(conf_dir, error)),
-        DirState::Present(entries) => Ok(Some(entries)),
+        DirState::Present(config) => Ok(Some(config)),
     }
 }
 
 /// Config loaded for a read-only command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReadOnlyConfig {
     /// Loaded entries; empty when the directory is missing or unreadable.
     pub entries: Vec<String>,
     /// Why an existing config directory could not be read, if it could not.
     pub unreadable: Option<String>,
+    /// Files that could not be read; `entries` holds those of the others.
+    pub unreadable_files: Vec<UnreadableFile>,
 }
 
 /// Loads config for read-only commands (`list`, `check`, `dep-path`).
@@ -341,17 +378,15 @@ pub struct ReadOnlyConfig {
 /// commands can warn once; startup paths ignore it.
 pub fn load_dir_for_runtime_read_only(conf_dir: &Path, env: &RuntimeEnv) -> Result<ReadOnlyConfig> {
     Ok(match load_dir_entries(conf_dir, Some(env))? {
-        DirState::Missing => ReadOnlyConfig {
-            entries: Vec::new(),
-            unreadable: None,
-        },
+        DirState::Missing => ReadOnlyConfig::default(),
         DirState::Unreadable(error) => ReadOnlyConfig {
-            entries: Vec::new(),
             unreadable: Some(unreadable(conf_dir, error).to_string()),
+            ..ReadOnlyConfig::default()
         },
-        DirState::Present(entries) => ReadOnlyConfig {
-            entries,
+        DirState::Present(config) => ReadOnlyConfig {
+            entries: config.entries,
             unreadable: None,
+            unreadable_files: config.unreadable_files,
         },
     })
 }
@@ -383,7 +418,7 @@ fn unreadable(conf_dir: &Path, error: io::Error) -> crate::Error {
     .into()
 }
 
-fn load_dir_entries(conf_dir: &Path, env: Option<&RuntimeEnv>) -> Result<DirState<Vec<String>>> {
+fn load_dir_entries(conf_dir: &Path, env: Option<&RuntimeEnv>) -> Result<DirState<Config>> {
     crate::cancellation::check()?;
     let mut files = match conf_files_state(conf_dir)? {
         DirState::Present(files) => files,
@@ -393,9 +428,15 @@ fn load_dir_entries(conf_dir: &Path, env: Option<&RuntimeEnv>) -> Result<DirStat
     files.sort();
 
     let mut entries = Vec::new();
+    let mut unreadable_files = Vec::new();
     for file in files {
-        let content = read_config_file(&file)?;
-        entries.extend(content.lines().filter_map(parse_config_line));
+        match read_config_file(&file)? {
+            Ok(content) => entries.extend(content.lines().filter_map(parse_config_line)),
+            Err(error) => unreadable_files.push(UnreadableFile {
+                path: file,
+                error: error.to_string(),
+            }),
+        }
     }
     // Dedupe by dep name before sorting so a user who declares the same
     // dep in two `*.conf` files gets the last (lex-order) definition rather
@@ -421,12 +462,23 @@ fn load_dir_entries(conf_dir: &Path, env: Option<&RuntimeEnv>) -> Result<DirStat
         }
     });
     sort_entries(&mut entries);
-    Ok(DirState::Present(entries))
+    Ok(DirState::Present(Config {
+        entries,
+        unreadable_files,
+    }))
 }
 
-fn read_config_file(path: &Path) -> Result<String> {
+/// Reads one config file.
+///
+/// The inner error means the file could not be read at all, which says nothing
+/// about what it declares. Content that no config file may have (another file
+/// type, too large, not UTF-8) is a mistake to fix and fails the load.
+fn read_config_file(path: &Path) -> Result<io::Result<String>> {
     crate::cancellation::check()?;
-    let metadata = fs::metadata(path)?;
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => return Ok(Err(error)),
+    };
     if !metadata.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -449,7 +501,10 @@ fn read_config_file(path: &Path) -> Result<String> {
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK);
-    let mut file = options.open(path)?;
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) => return Ok(Err(error)),
+    };
     if !file.metadata()?.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -465,7 +520,12 @@ fn read_config_file(path: &Path) -> Result<String> {
     let mut chunk = [0_u8; 8192];
     loop {
         crate::cancellation::check()?;
-        let count = file.read(&mut chunk)?;
+        let count = match file.read(&mut chunk) {
+            Ok(count) => count,
+            // A signal: the check above decides whether to stop.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Ok(Err(error)),
+        };
         if count == 0 {
             break;
         }
@@ -482,7 +542,7 @@ fn read_config_file(path: &Path) -> Result<String> {
         bytes.extend_from_slice(&chunk[..count]);
     }
     crate::cancellation::check()?;
-    String::from_utf8(bytes).map_err(|error| {
+    String::from_utf8(bytes).map(Ok).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -1013,11 +1073,11 @@ mod tests {
         let apt = RuntimeEnv::new("linux", "host").with_package_manager("apt");
 
         assert_eq!(
-            load_dir_for_runtime(&dir, &pacman).unwrap(),
+            load_dir_for_runtime(&dir, &pacman).unwrap().entries,
             vec!["ast-grep|pkg|ast-grep|pacman:ast-grep|mgr:pacman"]
         );
         assert_eq!(
-            load_dir_for_runtime(&dir, &apt).unwrap(),
+            load_dir_for_runtime(&dir, &apt).unwrap().entries,
             vec!["ast-grep|cargo|-|-|mgr:!pacman"]
         );
     }
@@ -1037,7 +1097,7 @@ tool pkg - - os:macos
         let env = RuntimeEnv::new("linux", "desk").with_package_manager("apt");
 
         assert_eq!(
-            load_dir_for_runtime(&dir, &env).unwrap(),
+            load_dir_for_runtime(&dir, &env).unwrap().entries,
             vec!["tool|custom|-|-|host:nas"]
         );
     }
@@ -1052,7 +1112,7 @@ tool pkg - - os:macos
         let pacman = RuntimeEnv::new("linux", "host").with_package_manager("pacman");
 
         assert_eq!(
-            load_dir_for_runtime(&dir, &pacman).unwrap(),
+            load_dir_for_runtime(&dir, &pacman).unwrap().entries,
             vec!["tool|cargo"]
         );
     }
@@ -1119,6 +1179,58 @@ tool pkg - - os:macos
     }
 
     #[test]
+    #[cfg(unix)]
+    fn loaders_report_a_file_they_cannot_read_and_keep_the_others() {
+        let dir = temp_dir("dangling-file");
+        write(&dir.join("20-kept.conf"), "tool pkg\n");
+        for name in ["10-gone.conf", "30-gone.conf"] {
+            std::os::unix::fs::symlink(dir.join("nowhere"), dir.join(name)).unwrap();
+        }
+
+        let config = load_dir_for_runtime(&dir, &linux()).unwrap();
+
+        assert_eq!(config.entries, ["tool|pkg"]);
+        let paths = config
+            .unreadable_files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, [dir.join("10-gone.conf"), dir.join("30-gone.conf")]);
+        assert!(
+            config.unreadable_files[0]
+                .to_string()
+                .starts_with("cannot read config file ")
+        );
+        assert_eq!(load_dir(&dir).unwrap(), ["tool|pkg"]);
+        let read_only = super::load_dir_for_runtime_read_only(&dir, &linux()).unwrap();
+        assert_eq!(read_only.entries, config.entries);
+        assert_eq!(read_only.unreadable_files, config.unreadable_files);
+        assert_eq!(read_only.unreadable, None);
+    }
+
+    #[test]
+    fn a_config_file_with_unusable_content_fails_every_loader() {
+        // It could be read, so its content is a mistake to fix. Skipping it
+        // would let an update run on without what it was meant to declare.
+        let dir = temp_dir("unusable-content");
+        write(&dir.join("10-kept.conf"), "tool pkg\n");
+        let broken = dir.join("20-broken.conf");
+        fs::write(&broken, b"\xff\xfe\n").unwrap();
+        assert!(load_dir_for_runtime(&dir, &linux()).is_err());
+        assert!(load_dir(&dir).is_err());
+
+        let too_large = fs::File::create(&broken).unwrap();
+        too_large
+            .set_len(super::MAX_CONFIG_FILE_BYTES as u64 + 1)
+            .unwrap();
+        assert!(load_dir_for_runtime(&dir, &linux()).is_err());
+
+        fs::remove_file(&broken).unwrap();
+        fs::create_dir(&broken).unwrap();
+        assert!(load_dir_for_runtime(&dir, &linux()).is_err());
+    }
+
+    #[test]
     fn read_only_loaders_treat_an_unreadable_config_directory_as_no_config() {
         // Startup and read-only callers (completion, `shdeps_load`,
         // `dep-path`, `list`, `check`) keep the historical behavior.
@@ -1135,13 +1247,7 @@ tool pkg - - os:macos
                 .is_some_and(|reason| reason.contains("cannot read config directory"))
         );
         let missing = super::load_dir_for_runtime_read_only(&dir.join("missing"), &linux());
-        assert_eq!(
-            missing.unwrap(),
-            super::ReadOnlyConfig {
-                entries: Vec::new(),
-                unreadable: None,
-            }
-        );
+        assert_eq!(missing.unwrap(), super::ReadOnlyConfig::default());
     }
 
     fn linux() -> RuntimeEnv {
