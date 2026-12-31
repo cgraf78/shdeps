@@ -360,6 +360,10 @@ pub(crate) fn install(
     ))
 }
 
+/// Installs the queued packages and returns the names of those now installed.
+///
+/// `changed` cannot tell that: it starts with every dependency that still owes
+/// its post hook, for example since an earlier attempt to install it failed.
 pub(crate) fn flush(
     queued: &[Queued],
     context: &Context<'_, impl Runner>,
@@ -368,9 +372,10 @@ pub(crate) fn flush(
     changed: &mut Vec<String>,
     summary: &mut Summary,
     progress: &mut dyn Progress,
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
+    let mut installed = BTreeSet::new();
     if queued.is_empty() {
-        return Ok(());
+        return Ok(installed);
     }
     if sudo == SudoStatus::UnavailableQuiet {
         return Err(io::Error::other("internal error: packages queued without quiet sudo").into());
@@ -382,7 +387,7 @@ pub(crate) fn flush(
         .collect::<Vec<_>>();
     let elevation = pkg::Elevation::for_manager(context.pkg_mgr, context.env);
     let Some(command) = pkg::install(context.pkg_mgr, &packages, elevation) else {
-        return Ok(());
+        return Ok(installed);
     };
 
     let mut intents = begin_mutations(txn, queued)?;
@@ -396,8 +401,9 @@ pub(crate) fn flush(
             if !changed.contains(&item.name) {
                 changed.push(item.name.clone());
             }
+            installed.insert(item.name.clone());
         }
-        return Ok(());
+        return Ok(installed);
     }
     cancellation::check()?;
 
@@ -420,12 +426,13 @@ pub(crate) fn flush(
             if !changed.contains(&item.name) {
                 changed.push(item.name.clone());
             }
+            installed.insert(item.name.clone());
         } else {
             cancellation::check()?;
             summary.failed.push(item.name.clone());
         }
     }
-    Ok(())
+    Ok(installed)
 }
 
 fn begin_mutations(txn: &Txn, queued: &[Queued]) -> Result<Vec<MutationIntent>> {

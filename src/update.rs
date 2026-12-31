@@ -1163,14 +1163,13 @@ where
                 summary.items.push(item);
             }
 
-            let pkg_changed_start = changed.len();
             let pkg_failed_start = summary.failed.len();
             for item in &queued {
                 if let Some(durable) = package_transitions.get_mut(&item.name) {
                     durable.mark_installing(context.roots)?;
                 }
             }
-            update_pkg::flush(
+            let successful_packages = update_pkg::flush(
                 &queued,
                 context,
                 sudo,
@@ -1180,10 +1179,6 @@ where
                 progress,
             )?;
             cancellation::check()?;
-            let successful_packages = changed[pkg_changed_start..]
-                .iter()
-                .cloned()
-                .collect::<BTreeSet<_>>();
             let failed_packages = summary.failed[pkg_failed_start..]
                 .iter()
                 .cloned()
@@ -1205,10 +1200,7 @@ where
                 }
             }
 
-            if !queued.is_empty()
-                || changed.len() != pkg_changed_start
-                || summary.failed.len() != pkg_failed_start
-            {
+            if !queued.is_empty() {
                 package_clean = false;
             }
             if package_clean {
@@ -6267,6 +6259,104 @@ post() { printf 'post\n' > "$SHDEPS_STATE_DIR/jq-post"; }
             fs::read_to_string(fixture.roots.state_dir.join("jq-post")).unwrap(),
             "post\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_change_that_failed_before_is_completed_by_the_run_that_installs_it() {
+        let fixture = Fixture::new("pkg-transition-owed-post");
+        fixture.write_lib();
+        fixture.write_hook(
+            "tool",
+            "post() { printf 'post\\n' >>\"$SHDEPS_STATE_DIR/post-runs\"; }\n",
+        );
+        let old_install = fixture.roots.install_dir.join("tool");
+        write_executable(&old_install.join("bin/tool"));
+        let old_public = fixture.roots.bin_dir.join("tool");
+        fs::create_dir_all(old_public.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(old_install.join("bin/tool"), &old_public).unwrap();
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+        let old_root = old_install.display().to_string();
+        let old = ManifestEntry::new("tool", "github:release", "tool", old_root);
+        manifest::upsert(&manifest_path, old).unwrap();
+        let entry = parse_entry("tool|pkg|tool|-|-", None);
+        let install_args = ["apt-get", "install", "-y", "tool"];
+        let update = |runner: FakeRunner| {
+            run(
+                std::slice::from_ref(&entry),
+                &manifest::read(&manifest_path).unwrap(),
+                &fixture.context(&manifest_path, &runner, "apt"),
+                Options::default(),
+            )
+            .unwrap()
+        };
+        let apt =
+            || FakeRunner::default().with_success("apt-cache", ["show", "tool"], "Package: tool\n");
+
+        let failed = update(apt().with_failure("sudo", install_args));
+        assert_eq!(failed.failed, ["tool"]);
+        assert!(crate::hooks::pending_post_path(&fixture.roots.state_dir, "tool").is_file());
+
+        let installed = update(
+            apt()
+                .with_success("sudo", install_args, "")
+                .with_command("tool"),
+        );
+        assert!(!installed.has_errors());
+        assert_eq!(installed.items[0].status, super::ItemStatus::Changed);
+        assert_eq!(installed.items[0].reason, super::ItemReason::Installed);
+        assert_eq!(
+            manifest::read(&manifest_path).unwrap().get("tool"),
+            Some(&ManifestEntry::new("tool", "pkg", "tool", ""))
+        );
+        assert!(crate::package_proof::current(
+            &fixture.roots.state_dir,
+            "tool",
+            "apt",
+            "tool",
+            "tool"
+        ));
+        assert!(!old_install.exists());
+
+        let later = update(FakeRunner::default().with_command("tool"));
+        assert_eq!(later.items[0].status, super::ItemStatus::Current);
+        assert_eq!(
+            fs::read_to_string(fixture.roots.state_dir.join("post-runs")).unwrap(),
+            "post\n",
+            "one installation owes one post hook"
+        );
+    }
+
+    #[test]
+    fn packages_that_owe_a_post_hook_are_reported_by_what_their_install_did() {
+        // One bad package makes the batch fail, so each is installed by itself.
+        let fixture = Fixture::new("pkg-owed-post-single");
+        fixture.write_lib();
+        for name in ["fd", "jq"] {
+            crate::hooks::mark_pending_post(&fixture.roots.state_dir, name).unwrap();
+        }
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+        let runner = FakeRunner::default()
+            .with_success("apt-cache", ["show", "jq"], "Package: jq\n")
+            .with_success("apt-cache", ["show", "fd"], "Package: fd\n")
+            .with_failure("sudo", ["apt-get", "install", "-y", "jq", "fd"])
+            .with_failure("sudo", ["apt-get", "install", "-y", "fd"])
+            .with_success("sudo", ["apt-get", "install", "-y", "jq"], "");
+
+        let summary = run(
+            &[
+                parse_entry("jq|pkg|jq|-|-", None),
+                parse_entry("fd|pkg|fd|-|-", None),
+            ],
+            &manifest::Manifest::default(),
+            &fixture.context(&manifest_path, &runner, "apt"),
+            Options::default(),
+        )
+        .unwrap();
+
+        assert_eq!(summary.items[0].status, super::ItemStatus::Changed);
+        assert_eq!(summary.items[1].status, super::ItemStatus::Failed);
+        assert_eq!(summary.failed, ["fd"]);
     }
 
     #[test]
