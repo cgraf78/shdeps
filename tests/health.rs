@@ -909,6 +909,30 @@ fn unsafe_method_transition_directory_blocks_even_when_empty() {
 }
 
 #[test]
+fn unreadable_method_transition_record_does_not_condemn_its_manifest() {
+    // The record is there, only unusable. Told to remove the manifest beside
+    // it, a user would lose what the record needs once it can be read again.
+    let fixture = Fixture::new("unreadable-transition-pair");
+    fixture.healthy_release("owner/tool", "tool");
+    let dir = private_transition_dir(&fixture);
+    let stem = transition_stem("owner/tool");
+    let record = dir.join(format!("{stem}.json"));
+    write_private(&record, "{}\n");
+    write_private(
+        &dir.join(format!("{stem}.manifest")),
+        "owner/tool|github:release|tool|-\n",
+    );
+
+    let output = fixture.health();
+
+    assert_exit(&output, 1);
+    assert_eq!(
+        keys(&output),
+        [key("fail", "owner/tool", "blocked-transition", &record)]
+    );
+}
+
+#[test]
 fn unexpected_method_transition_entries_block_updates() {
     let fixture = Fixture::new("unexpected-transition-entry");
     fixture.healthy_release("owner/tool", "tool");
@@ -941,7 +965,7 @@ fn unexpected_method_transition_entries_block_updates() {
         details,
         [
             "unexpected entry in method transition state; 'shdeps update' fails until this is resolved",
-            "unindexed prepared method-transition manifest exists; 'shdeps update' fails until this is resolved",
+            "unindexed prepared method-transition manifest exists; its record is gone, so verify installed state, remove this file and retry; 'shdeps update' fails until this is resolved",
         ]
     );
 }

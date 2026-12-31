@@ -253,6 +253,7 @@ fn entry_from_record(record: &DurableTransitionRecord) -> Entry {
 /// original manager, remove the stale transition record, and retry.
 fn pkg_identity_error(
     name: &str,
+    record: &Path,
     stored: Option<&PkgInstallerIdentity>,
     current: &PkgInstallerIdentity,
 ) -> crate::Error {
@@ -273,7 +274,8 @@ fn pkg_identity_error(
         None => std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "package installer journal for {name} predates installer binding and cannot be resumed safely; verify the package state with the original manager, remove the stale transition record, then retry",
+                "package installer journal for {name} predates installer binding and cannot be resumed safely; verify the package state with the original manager, remove {}, then retry",
+                stale_record(record),
             ),
         )
         .into(),
@@ -396,6 +398,31 @@ impl DurableTransition {
     pub(crate) fn finish(self, roots: &Roots) -> Result<()> {
         remove_durable_transition(&self.path, &self.record, roots)
     }
+}
+
+/// Names what an operator has to remove to give up an interrupted change.
+///
+/// The record alone is not enough: recovery refuses a prepared manifest whose
+/// record is gone, and with it every later update.
+fn stale_record(record: &Path) -> String {
+    format!(
+        "the stale transition record at {} together with {} (if it exists)",
+        record.display(),
+        record.with_extension("manifest").display()
+    )
+}
+
+/// Reason for refusing a prepared manifest without its record.
+///
+/// Shdeps writes the record first and removes it last, so this is what is left
+/// when somebody removed only the record. The live manifest names the old
+/// install, or the new one if the change was already committed; the file has no
+/// further use, but only a person can say that.
+fn unindexed_manifest(path: &Path) -> String {
+    format!(
+        "unindexed prepared method-transition manifest exists: {}; its record is gone, so verify installed state, remove this file and retry",
+        path.display()
+    )
 }
 
 fn durable_transition_dir(roots: &Roots) -> PathBuf {
@@ -806,6 +833,7 @@ fn begin_durable_transition_with_fingerprint(
             if record.target_pkg.as_ref() != Some(current) {
                 return Err(pkg_identity_error(
                     &entry.name,
+                    &path,
                     record.target_pkg.as_ref(),
                     current,
                 ));
@@ -840,10 +868,7 @@ fn begin_durable_transition_with_fingerprint(
         if fs::symlink_metadata(&prepared_manifest).is_ok() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                format!(
-                    "unindexed prepared method-transition manifest exists: {}",
-                    prepared_manifest.display()
-                ),
+                unindexed_manifest(&prepared_manifest),
             )
             .into());
         }
@@ -971,10 +996,7 @@ fn durable_transitions(roots: &Roots) -> Result<Vec<DurableTransition>> {
     if let Some(path) = prepared.into_iter().next() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!(
-                "unindexed prepared method-transition manifest exists: {}",
-                path.display()
-            ),
+            unindexed_manifest(&path),
         )
         .into());
     }
@@ -1193,8 +1215,8 @@ impl InstallingBlocker {
     fn message(&self, name: &str, record: &Path) -> String {
         match self {
             Self::NoLongerConfigured => format!(
-                "ambiguous interrupted method transition for {name} no longer matches configuration; restore the matching config entry and retry, or verify installed state, remove the stale transition record at {} and retry",
-                record.display()
+                "ambiguous interrupted method transition for {name} no longer matches configuration; restore the matching config entry and retry, or verify installed state, remove {} and retry",
+                stale_record(record)
             ),
             Self::InterruptedClones(clones) => {
                 let clones = clones
@@ -1207,7 +1229,7 @@ impl InstallingBlocker {
                 )
             }
             Self::PkgIdentity { stored, current } => {
-                pkg_identity_error(name, stored.as_ref(), current).to_string()
+                pkg_identity_error(name, record, stored.as_ref(), current).to_string()
             }
         }
     }
@@ -1364,13 +1386,19 @@ pub(crate) fn classify_pending(
     let mut verdicts = Vec::new();
     let mut records = Vec::new();
     let mut prepared = BTreeSet::new();
+    let mut unreadable = Vec::new();
     for path in paths {
         match path.extension().and_then(|extension| extension.to_str()) {
             Some("json") => match read_durable_transition(&path, roots) {
                 Ok(record) => records.push((path, record)),
                 Err(error) if error.is_not_found() => {}
                 // Recovery refuses an unreadable record before acting on any.
-                Err(error) => verdicts.push(blocked(owner(&path), path, error.to_string())),
+                // Its prepared manifest is not without a record, and may be
+                // needed once the record can be read again.
+                Err(error) => {
+                    unreadable.push(path.with_extension("manifest"));
+                    verdicts.push(blocked(owner(&path), path, error.to_string()));
+                }
             },
             Some("manifest") => match validate_private_transition_file(&path) {
                 Ok(()) => {
@@ -1427,11 +1455,11 @@ pub(crate) fn classify_pending(
             verdict,
         });
     }
-    for path in prepared {
-        let reason = format!(
-            "unindexed prepared method-transition manifest exists: {}",
-            path.display()
-        );
+    for path in prepared
+        .into_iter()
+        .filter(|path| !unreadable.contains(path))
+    {
+        let reason = unindexed_manifest(&path);
         verdicts.push(blocked(owner(&path), path, reason));
     }
     Ok(verdicts)
@@ -5784,6 +5812,12 @@ mod tests {
             error.to_string().contains("predates installer binding"),
             "unexpected error: {error}"
         );
+        for path in [&journal, &journal.with_extension("manifest")] {
+            assert!(
+                error.to_string().contains(path.to_str().unwrap()),
+                "the remedy names both files: {error}"
+            );
+        }
         let error =
             begin_durable_transition(&entry, Some(&transition), &roots, &manifest_path, Some(apt))
                 .unwrap_err();
@@ -5791,6 +5825,12 @@ mod tests {
             error.to_string().contains("predates installer binding"),
             "unexpected error: {error}"
         );
+        for path in [&journal, &journal.with_extension("manifest")] {
+            assert!(
+                error.to_string().contains(path.to_str().unwrap()),
+                "the remedy names both files: {error}"
+            );
+        }
     }
 
     #[test]
@@ -7213,7 +7253,10 @@ mod tests {
         let record = wedged.record.display().to_string();
         assert!(!detail.contains(&record), "{detail}");
         assert!(
-            detail.contains("remove the stale transition record and retry;"),
+            detail.contains(&format!(
+                "remove the stale transition record together with {} (if it exists) and retry;",
+                wedged.record.with_extension("manifest").display()
+            )),
             "{detail}"
         );
         let error = recover_with(&wedged, RELEASE_ENTRY)
@@ -7221,7 +7264,8 @@ mod tests {
             .to_string();
         assert!(
             error.contains(&format!(
-                "remove the stale transition record at {record} and retry"
+                "remove the stale transition record at {record} together with {} (if it exists) and retry",
+                wedged.record.with_extension("manifest").display()
             )),
             "{error}"
         );

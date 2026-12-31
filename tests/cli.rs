@@ -10612,6 +10612,72 @@ fn update_keeps_the_verdict_on_packages_it_did_not_look_at() {
     assert_eq!(record().unwrap(), complete);
 }
 
+/// A method change of `tool` that was interrupted and then given up in config.
+fn abandoned_method_change(name: &str) -> Fixture {
+    let fixture = Fixture::new(name);
+    fixture.write("conf/deps.conf", "tool custom\nother custom\n");
+    fixture.write(
+        "conf/hooks.d/tool.sh",
+        "exists() { return 1; }\ninstall() { return 1; }\n",
+    );
+    fixture.write("conf/hooks.d/other.sh", "exists() { return 0; }\n");
+    fixture.write("state/manifest", "tool|pkg|tool|\n");
+    let interrupted = run(&mut fixture.command(["update"]));
+    assert_eq!(interrupted.status.code(), Some(1), "{interrupted:?}");
+    fixture.write("conf/deps.conf", "other custom\n");
+    fixture
+}
+
+/// Removes every file of the transition state that `advice` names.
+fn remove_named_transition_files(fixture: &Fixture, advice: &str) -> usize {
+    let state = fixture.dir.join("state/.method-transitions-v1");
+    fs::read_dir(state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| advice.contains(path.to_str().unwrap()))
+        .map(|path| fs::remove_file(path).unwrap())
+        .count()
+}
+
+#[test]
+fn advice_on_an_abandoned_method_change_lets_the_next_update_succeed() {
+    let fixture = abandoned_method_change("transition-advice");
+
+    let refused = run(&mut fixture.command(["update"]));
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let advice = text(&refused.stderr);
+    assert!(
+        advice.contains("no longer matches configuration"),
+        "{advice}"
+    );
+
+    assert_eq!(remove_named_transition_files(&fixture, &advice), 2);
+    assert_success(&run(&mut fixture.command(["update"])));
+}
+
+#[test]
+fn update_says_how_to_go_on_when_only_the_transition_record_was_removed() {
+    // What the advice of earlier releases led to.
+    let fixture = abandoned_method_change("transition-old-advice");
+    for entry in fs::read_dir(fixture.dir.join("state/.method-transitions-v1")).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    let refused = run(&mut fixture.command(["update"]));
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let advice = text(&refused.stderr);
+    assert!(advice.contains("remove this file and retry"), "{advice}");
+
+    assert_eq!(remove_named_transition_files(&fixture, &advice), 1);
+    assert_success(&run(&mut fixture.command(["update"])));
+}
+
 #[test]
 fn prune_without_config_or_tracked_deps_is_a_clean_no_op() {
     // A fresh or config-less host has nothing to protect; refusing there
