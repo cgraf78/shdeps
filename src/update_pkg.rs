@@ -157,6 +157,10 @@ fn cache_disabled<R: Runner>(context: &Context<'_, R>, options: Options) -> Opti
         Some("reinstall enabled")
     } else if verbose_enabled(options, context.env_vars) {
         Some("verbose logging enabled")
+    } else if options.partial_config {
+        // The cache vouches for a complete config, and fingerprinting a file
+        // that cannot be read would fail.
+        Some("config incomplete")
     } else {
         None
     }

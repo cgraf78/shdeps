@@ -412,6 +412,20 @@ impl<'a> Scan<'a> {
             self.unreadable(None, &conf_dir, reason);
             self.config_complete = false;
         }
+        for file in &loaded.unreadable_files {
+            // Moving the file aside, the usual advice, would make orphans of
+            // everything it declares.
+            self.push(
+                ProblemKind::UnreadableState,
+                None,
+                Some(&file.path),
+                format!(
+                    "cannot read: {}; restore it, or remove it to give up the tools it declares",
+                    file.error
+                ),
+            );
+            self.config_complete = false;
+        }
         let pkg_mgr = (!pkg_mgr.is_empty()).then_some(pkg_mgr);
         let mut seen = BTreeSet::new();
         loaded

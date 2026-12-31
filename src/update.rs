@@ -44,6 +44,11 @@ pub struct Options {
     pub now: u64,
     /// Remote freshness TTL in seconds.
     pub remote_ttl: u64,
+    /// Some config file could not be read, so the entries are only part of
+    /// what is configured. An unread file may declare any installed dependency,
+    /// also one that another file declares differently, so nothing installed is
+    /// replaced and no obligation dropped on the strength of this config.
+    pub partial_config: bool,
 }
 
 impl Default for Options {
@@ -56,6 +61,7 @@ impl Default for Options {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_secs()),
             remote_ttl: 3600,
+            partial_config: false,
         }
     }
 }
@@ -289,11 +295,11 @@ pub struct Summary {
     pub items: Vec<Item>,
     /// Dependencies whose install or post hook failed.
     pub failed: Vec<String>,
-    /// How many of those are not active in this host's configuration.
+    /// How many items are not active in this host's configuration.
     ///
-    /// Their interrupted method change still needs a person. Totals that
+    /// They are here for an interrupted method change. Totals that
     /// start from the active dependencies must add them.
-    pub unconfigured_failures: usize,
+    pub unconfigured_items: usize,
     /// Failure details keyed by dependency name.
     ///
     /// Install failures already carry detail on their `Item`; post-hook
@@ -846,6 +852,10 @@ where
     // removed from this run entirely so no installer, transition, or post hook
     // can treat the old command as their own proof; the failure still makes
     // the run exit nonzero.
+    //
+    // While a config file cannot be read, the same dependencies only wait: that
+    // file may be what settles the conflict, and the advice to prune or to
+    // remove a record would drop something it asked for.
     let mut blocked = update_transition::identity_handoff_conflicts(
         manifest,
         entries,
@@ -857,15 +867,13 @@ where
         // one reason for the refusal. Report it all the same: its half-done
         // change stays until someone resolves it.
         if !managed.contains(&transition.name) {
-            let item = Item::failed(
-                transition.name.clone(),
-                ItemReason::Other,
-                transition.reason.clone(),
-            );
+            let item = blocked_item(&transition.name, &transition.reason, options);
             progress.item(group_for_method(&transition.target_method), &item)?;
-            summary.failed.push(transition.name.clone());
+            if item.failed {
+                summary.failed.push(transition.name.clone());
+            }
             summary.items.push(item);
-            summary.unconfigured_failures += 1;
+            summary.unconfigured_items += 1;
         }
         // The half-done install may have left its new command behind. Another
         // dependency must not take that for proof of its own install; the old
@@ -884,6 +892,14 @@ where
             });
         }
         blocked.insert(transition.name, transition.reason);
+    }
+    if options.partial_config {
+        for entry in entries
+            .iter()
+            .filter(|entry| may_be_overridden(entry, manifest, context.roots, context.env))
+        {
+            blocked.entry(entry.name.clone()).or_default();
+        }
     }
     // Every other method removes the managed checkout once it is installed.
     // Decide before anything of the new method runs, so that the old install
@@ -921,13 +937,11 @@ where
             .iter()
             .filter(|entry| blocked.contains_key(&entry.name) && active(entry, context.env))
         {
-            let item = Item::failed(
-                entry.name.clone(),
-                ItemReason::Other,
-                blocked[&entry.name].clone(),
-            );
+            let item = blocked_item(&entry.name, &blocked[&entry.name], options);
             progress.item(group_for_method(&entry.method), &item)?;
-            summary.failed.push(entry.name.clone());
+            if item.failed {
+                summary.failed.push(entry.name.clone());
+            }
             summary.items.push(item);
         }
         unblocked_entries = entries
@@ -1201,6 +1215,14 @@ where
                 cancellation::check()?;
                 update_pkg::write_cache(entries, context, installable_package_count, options)?;
             }
+            if options.partial_config {
+                // This run did not look at these, so their verdict stands.
+                unavailable.extend(
+                    previously_unavailable
+                        .into_iter()
+                        .filter(|(name, _)| !entries.iter().any(|entry| entry.name == *name)),
+                );
+            }
             // Last, so this advisory record never blocks installs or their
             // transition bookkeeping.
             crate::pkg_unavailable::write(
@@ -1392,7 +1414,7 @@ where
     run_post_hooks(
         &changed,
         &managed,
-        &owned,
+        (!options.partial_config).then_some(&owned),
         context,
         &hook_txn,
         &mut summary,
@@ -1539,6 +1561,71 @@ pub(crate) fn dashboard_stage_index(stage: &str) -> usize {
         GROUP_NPM => 6,
         GROUP_CUSTOM => 7,
         _ => 8,
+    }
+}
+
+/// The outcome of a dependency this run leaves alone because of a conflict,
+/// or, while a config file cannot be read, because that file may decide.
+fn blocked_item(name: &str, reason: &str, options: Options) -> Item {
+    if options.partial_config {
+        Item::skipped(
+            name,
+            ItemReason::Other,
+            "left as it is until every config file can be read",
+        )
+    } else {
+        Item::failed(name, ItemReason::Other, reason)
+    }
+}
+
+/// Returns whether an unread config file may be what overrides `entry`.
+///
+/// What is installed then differs from this declaration, and applying the
+/// declaration would replace what that file asked for. Only ask this while a
+/// config file cannot be read: with a complete config the same difference is
+/// an ordinary change to apply.
+pub(crate) fn may_be_overridden(
+    entry: &Entry,
+    manifest: &Manifest,
+    roots: &Roots,
+    env: &RuntimeEnv,
+) -> bool {
+    let Some(installed) = manifest.get(&entry.name) else {
+        return false;
+    };
+    let same_command = installed.cmd == entry.cmd;
+    match entry.method.as_str() {
+        // Not resolved yet: it can still become either of these.
+        method::GITHUB => {
+            !same_command
+                || !matches!(
+                    installed.method.as_str(),
+                    method::GITHUB_REPO | method::GITHUB_RELEASE
+                )
+        }
+        // The manifest does not name the package, only its proof does.
+        method::PKG => {
+            let package = config::resolve_override_for_runtime(
+                &entry.name,
+                &entry.aliases,
+                Some(env.package_manager()),
+                env.is_android(),
+            );
+            // `NONE` installs and replaces nothing. Without a proof the
+            // package was recorded but never installed, so there is nothing
+            // to keep.
+            package != "NONE"
+                && (installed.method != method::PKG
+                    || !same_command
+                    || crate::package_proof::names_another(
+                        &roots.state_dir,
+                        &entry.name,
+                        env.package_manager(),
+                        &package,
+                        &entry.cmd,
+                    ))
+        }
+        method => installed.method != method || !same_command,
     }
 }
 
@@ -2199,10 +2286,15 @@ fn record_changed(changed: &mut Vec<String>, name: String) {
     }
 }
 
+/// Runs the pending `post()` hooks.
+///
+/// `owned` is `None` when a config file could not be read. An obligation may
+/// then belong to a dependency that file declares, or need a hook that is away
+/// with it, so none is retired without having run.
 fn run_post_hooks(
     changed: &[String],
     managed: &BTreeSet<String>,
-    owned: &BTreeSet<String>,
+    owned: Option<&BTreeSet<String>>,
     context: &Context<'_, impl Runner>,
     txn: &Txn,
     summary: &mut Summary,
@@ -2213,6 +2305,9 @@ fn run_post_hooks(
     for name in changed {
         cancellation::check()?;
         if !managed.contains(name) {
+            let Some(owned) = owned else {
+                continue;
+            };
             // Prune keeps this install; hold the obligation untouched (no
             // run, no failure) until update manages the dependency again.
             if installed.get(name).is_some() && owned.contains(name) {
@@ -2232,6 +2327,9 @@ fn run_post_hooks(
             .hooks
             .post_with_txn(name, context.roots, Some(txn))?;
         cancellation::check()?;
+        if owned.is_none() && post == Post::MissingHook {
+            continue;
+        }
         let deferred = match post {
             Post::SudoRequired => match authenticate_hook_sudo(context.runner, progress)? {
                 HookSudo::Authenticated => {
@@ -6537,7 +6635,7 @@ post() { printf 'post\n' > "$SHDEPS_STATE_DIR/jq-post"; }
             failed.sort();
             assert_eq!(failed, ["renamed", "tool"], "{summary:#?}");
             assert!(!fixture.roots.state_dir.join("renamed-ran").exists());
-            assert_eq!(summary.unconfigured_failures, 1, "{summary:#?}");
+            assert_eq!(summary.unconfigured_items, 1, "{summary:#?}");
             let manifest = manifest::read(&manifest_path).unwrap();
             assert_eq!(manifest.get("tool"), Some(&old));
             assert!(manifest.get("renamed").is_none());

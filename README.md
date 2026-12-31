@@ -741,6 +741,8 @@ shdeps prune --dry-run # preview without removing
 
 For `pkg` deps, prune warns that manual removal is needed (system packages may be shared). For `custom` deps, prune calls the optional `uninstall()` hook function.
 
+When a config file cannot be read, for example a link whose target is gone, nothing it declares counts as removed: `shdeps update` names the file, updates what the other files declare, and exits 1, and `shdeps prune` refuses to run. A dep that is installed differently from what the other files declare is left alone until the file is back, because that file may be what overrides them. To drop those deps for good, remove the file or link itself.
+
 ### Health Checks
 
 `shdeps health` reports problems with installed dependencies for health

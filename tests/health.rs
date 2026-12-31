@@ -1678,6 +1678,26 @@ fn unreadable_state_exits_three_with_a_fail_row() {
 }
 
 #[test]
+fn unreadable_config_file_is_named_and_the_other_tools_are_still_checked() {
+    let fixture = Fixture::new("dangling-conf");
+    fixture.healthy_release("owner/tool", "tool");
+    fs::remove_file(fixture.path("bin/tool")).unwrap();
+    let complete = keys(&fixture.health());
+    assert!(!complete.is_empty());
+    let link = fixture.link(&fixture.path("gone/extra.conf"), "conf/90-extra.conf");
+
+    let output = fixture.health();
+
+    assert_exit(&output, 3);
+    let mut expected = vec![key("fail", "-", "unreadable-state", &link)];
+    expected.extend(complete);
+    let mut found = keys(&output);
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+#[test]
 fn fifo_in_place_of_a_ledger_is_unreadable_not_a_hang() {
     let fixture = Fixture::new("fifo-ledger");
     fixture.healthy_release("owner/tool", "tool");

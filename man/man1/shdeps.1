@@ -169,6 +169,12 @@ Config files use a whitespace-delimited format.
 All
 .B *.conf
 files in the config directory are loaded, sorted alphabetically.
+A file that cannot be read, such as a link whose target is gone, is named and
+skipped:
+.B update
+still updates what the other files declare but exits 1, and
+.B prune
+refuses to run.
 Lines starting with
 .B #
 are comments.

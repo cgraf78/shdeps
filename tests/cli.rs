@@ -9805,6 +9805,813 @@ fn prune_refuses_when_config_directory_is_unreadable() {
     );
 }
 
+/// Makes `conf/<name>` a link to a file that does not exist, as dotfiles
+/// leave it when the checkout behind their config links is gone.
+fn link_config_to_nowhere(fixture: &Fixture, name: &str) -> PathBuf {
+    let link = fixture.dir.join("conf").join(name);
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(fixture.dir.join("gone").join(name), &link).unwrap();
+    link
+}
+
+/// A custom hook that installs a marker and records each `post()` run.
+const MARKER_HOOK: &str = r#"
+exists() { test -f "$SHDEPS_STATE_DIR/$1-installed"; }
+install() { : >"$SHDEPS_STATE_DIR/$1-installed"; }
+post() { printf 'post\n' >>"$SHDEPS_STATE_DIR/$1-post"; }
+uninstall() { : >"$SHDEPS_STATE_DIR/$1-uninstalled"; }
+"#;
+
+#[test]
+fn update_skips_a_config_link_that_leads_nowhere_and_updates_the_rest() {
+    let fixture = Fixture::new("update-dangling-conf");
+    fixture.write("conf/10-base.conf", "tool custom\n");
+    fixture.write("conf/hooks.d/tool.sh", MARKER_HOOK);
+    let link = link_config_to_nowhere(&fixture, "90-extra.conf");
+    // Installed by the file that is gone: neither an orphan nor removed.
+    fixture.write("state/manifest", "extra|custom|extra|\n");
+
+    let output = run(&mut fixture.command(["update"]));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(fixture.dir.join("state/tool-installed").exists());
+    assert!(text(&output.stdout).contains("changed  tool"), "{output:?}");
+    assert_eq!(
+        text(&output.stderr),
+        format!(
+            "warning: cannot read config file {}: No such file or directory (os error 2); \
+             skipped, and nothing it may declare is removed or replaced\n",
+            link.display()
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("state/manifest")).unwrap(),
+        "extra|custom|extra|\ntool|custom|tool|\n"
+    );
+
+    // A second run says it again: the config is still incomplete.
+    let second = run(&mut fixture.command(["update"]));
+    assert_eq!(second.status.code(), Some(1), "{second:?}");
+    assert_eq!(second.stderr, output.stderr);
+
+    // Quiet hides progress, never the reason for a failed run.
+    let quiet = run(&mut fixture.command(["-q", "update"]));
+    assert_eq!(quiet.status.code(), Some(1), "{quiet:?}");
+    assert_eq!(quiet.stderr, output.stderr);
+
+    // Once the file is back the run is clean again.
+    fixture.write("gone/90-extra.conf", "extra custom\n");
+    fixture.write("conf/hooks.d/extra.sh", MARKER_HOOK);
+    let healed = run(&mut fixture.command(["update"]));
+    assert_success(&healed);
+    assert_eq!(text(&healed.stderr), "");
+}
+
+#[test]
+fn update_names_every_config_file_it_cannot_read() {
+    let fixture = Fixture::new("update-two-dangling-conf");
+    fixture.write("conf/10-base.conf", "tool custom\n");
+    fixture.write("conf/hooks.d/tool.sh", MARKER_HOOK);
+    let first = link_config_to_nowhere(&fixture, "20-one.conf");
+    let second = link_config_to_nowhere(&fixture, "30-two.conf");
+
+    let output = run(&mut fixture.command(["update"]));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = text(&output.stderr);
+    let lines = stderr.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2, "{output:?}");
+    assert!(lines[0].contains(first.to_str().unwrap()), "{output:?}");
+    assert!(lines[1].contains(second.to_str().unwrap()), "{output:?}");
+}
+
+#[test]
+fn update_with_only_unreadable_config_files_is_not_an_empty_config() {
+    let fixture = Fixture::new("update-only-dangling-conf");
+    let link = link_config_to_nowhere(&fixture, "deps.conf");
+    fixture.write("state/manifest", "tool|custom|tool|\n");
+
+    let output = run(&mut fixture.command(["update"]));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(text(&output.stdout), "");
+    assert!(
+        text(&output.stderr).contains(link.to_str().unwrap()),
+        "{output:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("state/manifest")).unwrap(),
+        "tool|custom|tool|\n"
+    );
+}
+
+#[test]
+fn update_jsonl_reports_an_unreadable_config_file_on_stderr_only() {
+    // The parent renderer takes the reason of a failed run from the last
+    // stderr line; an event as well would show it twice.
+    let fixture = Fixture::new("update-dangling-conf-jsonl");
+    fixture.write("conf/10-base.conf", "tool custom\n");
+    fixture.write("conf/hooks.d/tool.sh", MARKER_HOOK);
+    let link = link_config_to_nowhere(&fixture, "90-extra.conf");
+    fixture.write("state/manifest", "extra|custom|extra|\n");
+
+    let output = run(fixture.command(["update"]).env("SHDEPS_PROGRESS", "jsonl"));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let events = jsonl(&output.stdout);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "summary" && event["changed"] == 1),
+        "{events:#?}"
+    );
+    assert!(
+        !events.iter().any(|event| event["event"] == "warning"),
+        "neither an orphan nor a repeated warning: {events:#?}"
+    );
+    assert!(
+        text(&output.stderr)
+            .lines()
+            .last()
+            .is_some_and(|line| line.contains(link.to_str().unwrap())),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn update_keeps_an_install_whose_method_only_the_unreadable_file_may_declare() {
+    // The extra file overrides the base declaration. Without it the base
+    // method would win, and the method change would remove the install.
+    let fixture = Fixture::new("update-dangling-conf-method");
+    fixture.write(
+        "conf/10-base.conf",
+        "owner/tool custom tool\nother custom\n",
+    );
+    fixture.write("conf/hooks.d/owner/tool.sh", MARKER_HOOK);
+    fixture.write("conf/hooks.d/other.sh", MARKER_HOOK);
+    link_config_to_nowhere(&fixture, "90-extra.conf");
+    fixture.write_executable("share/owner/tool/bin/tool", "#!/bin/sh\n");
+    let manifest = format!(
+        "owner/tool|github:repo|tool|{}\n",
+        fixture.dir.join("share/owner/tool").display()
+    );
+    fixture.write("state/manifest", &manifest);
+
+    let output = run(&mut fixture.command(["update"]));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(fixture.dir.join("share/owner/tool/bin/tool").exists());
+    assert!(!fixture.dir.join("state/owner/tool-installed").exists());
+    assert!(fixture.dir.join("state/other-installed").exists());
+    assert!(text(&output.stdout).contains("1 skipped"), "{output:?}");
+    assert!(
+        fs::read_to_string(fixture.dir.join("state/manifest"))
+            .unwrap()
+            .contains(&manifest)
+    );
+    let verbose = run(&mut fixture.command(["-v", "update"]));
+    assert!(
+        text(&verbose.stdout)
+            .contains("owner/tool: left as it is until every config file can be read"),
+        "{verbose:?}"
+    );
+}
+
+#[test]
+fn update_keeps_an_install_whose_command_only_the_unreadable_file_may_declare() {
+    let fixture = Fixture::new("update-dangling-conf-cmd");
+    fixture.write("conf/10-base.conf", "tool custom\n");
+    fixture.write("conf/hooks.d/tool.sh", MARKER_HOOK);
+    link_config_to_nowhere(&fixture, "90-extra.conf");
+    fixture.write("state/manifest", "tool|custom|other-command|\n");
+
+    let output = run(&mut fixture.command(["update"]));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!fixture.dir.join("state/tool-installed").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("state/manifest")).unwrap(),
+        "tool|custom|other-command|\n"
+    );
+}
+
+#[test]
+fn update_keeps_an_unfinished_post_of_a_tool_from_an_unreadable_file() {
+    let fixture = Fixture::new("update-dangling-conf-post");
+    fixture.write("conf/10-base.conf", "tool custom\n");
+    fixture.write("conf/hooks.d/tool.sh", MARKER_HOOK);
+    fixture.write("gone/90-extra.conf", "extra custom\n");
+    let link = link_config_to_nowhere(&fixture, "90-extra.conf");
+    fixture.write(
+        "conf/hooks.d/extra.sh",
+        &format!("{MARKER_HOOK}\npost() {{ return 1; }}\n"),
+    );
+    let first = run(&mut fixture.command(["update"]));
+    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    assert!(text(&first.stderr).contains("extra: post hook failed"));
+
+    fs::remove_file(fixture.dir.join("gone/90-extra.conf")).unwrap();
+    let missing = run(&mut fixture.command(["update"]));
+    assert!(text(&missing.stderr).contains(link.to_str().unwrap()));
+    assert!(!text(&missing.stderr).contains("post hook failed"));
+
+    fixture.write("gone/90-extra.conf", "extra custom\n");
+    fixture.write("conf/hooks.d/extra.sh", MARKER_HOOK);
+    let healed = run(&mut fixture.command(["update"]));
+    assert_success(&healed);
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("state/extra-post")).unwrap(),
+        "post\n"
+    );
+}
+
+#[test]
+fn update_checks_packages_while_a_config_file_cannot_be_read() {
+    // The package cache fingerprints every config file, so a file that exists
+    // but cannot be opened must not stop the run there instead.
+    let fixture = Fixture::new("update-locked-conf-packages");
+    fixture.write("conf/10-base.conf", "pkg-tool pkg\n");
+    fixture.write("conf/90-extra.conf", "extra custom\n");
+    fixture.write_executable("fakebin/pkg-tool", "#!/bin/sh\nexit 0\n");
+    fixture.write_executable("fakebin/apt-get", "#!/bin/sh\nexit 0\n");
+    fixture.write_executable(
+        "fakebin/dpkg-query",
+        "#!/bin/sh\ncase \"$*\" in\n*Status*) echo 'install ok installed' ;;\n*) printf 'pkg-tool\\t1.0\\n' ;;\nesac\n",
+    );
+    let locked = fixture.dir.join("conf/90-extra.conf");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&locked).is_ok() {
+        // Running as root: permissions cannot make the file unreadable.
+        return;
+    }
+
+    let output = run(fixture.command(["update"]).env("SHDEPS_PKG_MGR", "apt"));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        text(&output.stdout).contains("Packages: 1 current"),
+        "{output:?}"
+    );
+    let stderr = text(&output.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{output:?}");
+    assert!(stderr.contains("Permission denied"), "{output:?}");
+    assert!(!fixture.dir.join("state/.pkg-check-cache").exists());
+}
+
+#[test]
+fn unreadable_config_file_keeps_read_only_commands_working() {
+    let fixture = Fixture::new("read-only-dangling-conf");
+    fixture.write("conf/10-base.conf", "owner/tool github:repo tool\n");
+    fixture.write("share/owner/tool/share/file", "content\n");
+    let complete = |args: &[&str]| {
+        let mut command = fixture.command([""; 0]);
+        command.args(args);
+        run(&mut command)
+    };
+    // The startup paths stay silent and answer from the files they can read.
+    let silent: [&[&str]; 4] = [
+        &["dep-path", "owner/tool", "share/file"],
+        &["__api", "dep-file", "owner/tool", "share/file"],
+        &["__api", "load-count"],
+        &["__api", "completion-dep-names"],
+    ];
+    let before = silent.map(complete);
+    let list_before = complete(&["list"]);
+
+    let link = link_config_to_nowhere(&fixture, "90-extra.conf");
+
+    for (args, want) in silent.iter().zip(before) {
+        let got = complete(args);
+        assert_success(&want);
+        assert_eq!(got.status.code(), want.status.code(), "{args:?}: {got:?}");
+        assert_eq!(got.stdout, want.stdout, "{args:?}");
+        assert_eq!(got.stderr, want.stderr, "{args:?}");
+    }
+    let warning = format!("warning: cannot read config file {}", link.display());
+    let list = complete(&["list"]);
+    assert_success(&list);
+    assert_eq!(list.stdout, list_before.stdout);
+    assert_eq!(text(&list.stderr).lines().count(), 1, "{list:?}");
+    assert!(text(&list.stderr).starts_with(&warning), "{list:?}");
+    let check = complete(&["check", "extra"]);
+    assert_eq!(check.status.code(), Some(1), "{check:?}");
+    assert!(text(&check.stderr).starts_with(&warning), "{check:?}");
+}
+
+#[test]
+fn prune_refuses_while_a_config_file_cannot_be_read() {
+    let fixture = Fixture::new("prune-dangling-conf");
+    fixture.write("conf/10-base.conf", "tool custom\n");
+    fixture.write("conf/hooks.d/extra.sh", MARKER_HOOK);
+    let link = link_config_to_nowhere(&fixture, "90-extra.conf");
+
+    // With nothing tracked there is nothing to lose.
+    let untracked = run(&mut fixture.command(["prune", "-y"]));
+    assert_success(&untracked);
+
+    let manifest = "tool|custom|tool|\nextra|custom|extra|\n";
+    fixture.write("state/manifest", manifest);
+    let refused = [
+        run(&mut fixture.command(["prune", "-y"])),
+        run(&mut fixture.command(["-q", "prune", "-y"])),
+        run(&mut fixture.command(["prune", "--dry-run"])),
+    ];
+
+    for output in refused {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(text(&output.stdout), "");
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains(link.to_str().unwrap()), "{output:?}");
+        assert!(stderr.contains("refusing to prune"), "{output:?}");
+    }
+    assert!(!fixture.dir.join("state/extra-uninstalled").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("state/manifest")).unwrap(),
+        manifest
+    );
+}
+
+#[test]
+fn update_still_rejects_a_config_file_with_unusable_content() {
+    // Broken content is a mistake to fix, not a file that is away.
+    let fixture = Fixture::new("update-invalid-conf");
+    fixture.write("conf/10-base.conf", "tool custom\n");
+    fixture.write("conf/hooks.d/tool.sh", MARKER_HOOK);
+    fs::write(fixture.dir.join("conf/90-extra.conf"), b"\xff\xfe\n").unwrap();
+
+    let output = run(&mut fixture.command(["update"]));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("not valid UTF-8"),
+        "{output:?}"
+    );
+    assert!(!fixture.dir.join("state/tool-installed").exists());
+}
+
+/// A fixture whose `extra.conf` can be taken away and put back.
+fn fixture_with_extra(name: &str, base: &str, extra: &str) -> Fixture {
+    let fixture = Fixture::new(name);
+    fixture.write("conf/10-base.conf", base);
+    link_config_to_nowhere(&fixture, "90-extra.conf");
+    fixture.write("gone/90-extra.conf", extra);
+    fixture
+}
+
+fn take_extra_away(fixture: &Fixture) {
+    fs::rename(
+        fixture.dir.join("gone/90-extra.conf"),
+        fixture.dir.join("gone/away"),
+    )
+    .unwrap();
+}
+
+fn put_extra_back(fixture: &Fixture) {
+    fs::rename(
+        fixture.dir.join("gone/away"),
+        fixture.dir.join("gone/90-extra.conf"),
+    )
+    .unwrap();
+}
+
+/// Fills `fakebin` with only what the hooks need, so that no program of the host
+/// satisfies a prerequisite.
+fn link_hook_programs(fixture: &Fixture) {
+    fs::create_dir_all(fixture.dir.join("fakebin")).unwrap();
+    for command in ["bash", "env", "cat", "mkdir", "rm", "mktemp", "sh"] {
+        let link = fixture.dir.join("fakebin").join(command);
+        let program = ["/usr/bin", "/bin"]
+            .map(|dir| Path::new(dir).join(command))
+            .into_iter()
+            .find(|path| path.exists())
+            .unwrap();
+        std::os::unix::fs::symlink(program, link).unwrap();
+    }
+}
+
+#[test]
+fn update_keeps_the_post_of_a_tool_that_was_never_recorded() {
+    // Its install failed half-way, so only the pending post names it.
+    let fixture = fixture_with_extra(
+        "dangling-conf-post-no-row",
+        "tool custom\n",
+        "extra custom\n",
+    );
+    fixture.write("conf/hooks.d/tool.sh", MARKER_HOOK);
+    fixture.write(
+        "conf/hooks.d/extra.sh",
+        &format!(
+            "{MARKER_HOOK}\ninstall() {{ : >\"$SHDEPS_STATE_DIR/$1-installed\"; return 1; }}\n"
+        ),
+    );
+    let first = run(&mut fixture.command(["update"]));
+    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    assert!(
+        !fs::read_to_string(fixture.dir.join("state/manifest"))
+            .unwrap()
+            .contains("extra")
+    );
+
+    take_extra_away(&fixture);
+    run(&mut fixture.command(["update"]));
+    put_extra_back(&fixture);
+    let healed = run(&mut fixture.command(["update"]));
+
+    assert_success(&healed);
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("state/extra-post")).unwrap(),
+        "post\n"
+    );
+}
+
+#[test]
+fn update_does_not_need_the_tools_of_a_method_it_does_not_apply() {
+    let fixture = fixture_with_extra(
+        "dangling-conf-prerequisite",
+        "tool uv tool\nother custom\n",
+        "tool custom tool\n",
+    );
+    fixture.write("conf/hooks.d/tool.sh", MARKER_HOOK);
+    fixture.write("conf/hooks.d/other.sh", MARKER_HOOK);
+    link_hook_programs(&fixture);
+    let update = || {
+        run(fixture
+            .command(["update"])
+            .env("PATH", fixture.dir.join("fakebin")))
+    };
+    assert_success(&update());
+    fs::remove_file(fixture.dir.join("state/other-installed")).unwrap();
+
+    take_extra_away(&fixture);
+    let output = update();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!text(&output.stderr).contains("missing required tools"));
+    assert!(
+        fixture.dir.join("state/other-installed").exists(),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn update_lets_an_interrupted_method_change_wait_for_the_unreadable_file() {
+    let fixture = fixture_with_extra(
+        "dangling-conf-interrupted",
+        "other custom\n",
+        "tool custom tool\n",
+    );
+    fixture.write("conf/hooks.d/other.sh", MARKER_HOOK);
+    fixture.write(
+        "conf/hooks.d/tool.sh",
+        &format!(
+            "{MARKER_HOOK}\ninstall() {{ [ -e \"$SHDEPS_STATE_DIR/ready\" ] && : >\"$SHDEPS_STATE_DIR/$1-installed\"; }}\n"
+        ),
+    );
+    fixture.write("state/manifest", "tool|pkg|tool|\n");
+    let interrupted = run(&mut fixture.command(["update"]));
+    assert_eq!(interrupted.status.code(), Some(1), "{interrupted:?}");
+
+    take_extra_away(&fixture);
+    let waiting = run(&mut fixture.command(["-v", "update"]));
+
+    // No failure and no advice to remove the record by hand: it is needed.
+    assert_eq!(waiting.status.code(), Some(1), "{waiting:?}");
+    assert_eq!(text(&waiting.stderr).lines().count(), 1, "{waiting:?}");
+    assert!(
+        text(&waiting.stdout).contains("tool: left as it is until every config file can be read"),
+        "{waiting:?}"
+    );
+
+    put_extra_back(&fixture);
+    fixture.write("state/ready", "");
+    assert_success(&run(&mut fixture.command(["update"])));
+    assert!(
+        fs::read_to_string(fixture.dir.join("state/manifest"))
+            .unwrap()
+            .contains("tool|custom|tool|")
+    );
+}
+
+#[test]
+fn update_does_not_run_the_post_of_a_tool_it_keeps_as_installed() {
+    let fixture = fixture_with_extra(
+        "dangling-conf-held-post",
+        "tool pkg tool\n",
+        "tool custom tool\n",
+    );
+    fixture.write(
+        "conf/hooks.d/tool.sh",
+        &format!("{MARKER_HOOK}\npost() {{ return 1; }}\n"),
+    );
+    let failed = run(&mut fixture.command(["update"]));
+    assert!(text(&failed.stderr).contains("tool: post hook failed"));
+
+    take_extra_away(&fixture);
+    fixture.write("conf/hooks.d/tool.sh", MARKER_HOOK);
+    run(&mut fixture.command(["update"]));
+    assert!(!fixture.dir.join("state/tool-post").exists());
+
+    put_extra_back(&fixture);
+    assert_success(&run(&mut fixture.command(["update"])));
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("state/tool-post")).unwrap(),
+        "post\n"
+    );
+}
+
+#[test]
+fn update_does_not_report_a_tool_that_is_filtered_out_here_as_kept() {
+    let fixture = Fixture::new("dangling-conf-filtered");
+    fixture.write(
+        "conf/10-base.conf",
+        "tool pkg tool - os:macos\nother custom\n",
+    );
+    fixture.write("conf/hooks.d/other.sh", MARKER_HOOK);
+    link_config_to_nowhere(&fixture, "90-extra.conf");
+    fixture.write("state/manifest", "tool|custom|tool|\n");
+
+    let output = run(&mut fixture.command(["-v", "update"]));
+
+    assert!(
+        !text(&output.stdout).contains("tool: left as it is"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn update_reports_a_tool_it_keeps_without_advice_for_a_conflict() {
+    // The base gives `a` the command that `b` of the extra file owns. Told to
+    // prune, the user would drop what that file declares.
+    let fixture = fixture_with_extra(
+        "dangling-conf-handoff",
+        "a custom tool\n",
+        "a custom atool\nb custom tool\n",
+    );
+    fixture.write("conf/hooks.d/a.sh", MARKER_HOOK);
+    fixture.write("conf/hooks.d/b.sh", MARKER_HOOK);
+    assert_success(&run(&mut fixture.command(["update"])));
+    let manifest = fs::read_to_string(fixture.dir.join("state/manifest")).unwrap();
+
+    take_extra_away(&fixture);
+    let output = run(&mut fixture.command(["update"]));
+
+    assert_eq!(text(&output.stderr).lines().count(), 1, "{output:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("state/manifest")).unwrap(),
+        manifest
+    );
+}
+
+#[test]
+fn update_keeps_a_package_that_only_the_unreadable_file_may_name() {
+    // Both files install `tool` through the package manager, but only the
+    // extra one says what the package is called here.
+    let fixture = fixture_with_extra(
+        "dangling-conf-package",
+        "tool pkg tool\n",
+        "tool pkg tool apt:tool-extra\n",
+    );
+    fixture.write_executable("fakebin/tool", "#!/bin/sh\nexit 0\n");
+    fixture.write_executable("fakebin/sudo", "#!/bin/sh\nexit 0\n");
+    for tool in ["apt-get", "dpkg", "dpkg-query"] {
+        fixture.write_executable(
+            format!("fakebin/{tool}"),
+            "#!/bin/sh\necho \"${0##*/} $*\" >>\"$HOME/calls\"\n\
+             case \"$*\" in *tool-extra*) echo 'install ok installed'; exit 0 ;; esac\nexit 1\n",
+        );
+    }
+    // The base's own name is a package, too, only not the installed one.
+    fixture.write_executable("fakebin/apt-cache", "#!/bin/sh\necho 'Package: tool'\n");
+    fs::create_dir_all(fixture.dir.join("home")).unwrap();
+    let update = || run(fixture.command(["update"]).env("SHDEPS_PKG_MGR", "apt"));
+    let proof = || fs::read_to_string(fixture.dir.join("state/tool.pkg-proof")).unwrap();
+    assert_success(&update());
+    let complete = proof();
+    assert!(complete.contains("package=tool-extra\n"), "{complete}");
+    fs::remove_file(fixture.dir.join("home/calls")).unwrap();
+
+    take_extra_away(&fixture);
+    let output = update();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(text(&output.stdout).contains("1 skipped"), "{output:?}");
+    assert_eq!(proof(), complete);
+    let calls = fs::read_to_string(fixture.dir.join("home/calls")).unwrap_or_default();
+    assert!(!calls.contains("install -y"), "{calls}");
+}
+
+#[test]
+fn update_installs_a_recorded_package_that_was_never_installed() {
+    // A row without a proof is what an install leaves that got no further, for
+    // example without sudo. It is no reason to wait for the unreadable file.
+    let fixture = Fixture::new("dangling-conf-unproven-package");
+    fixture.write("conf/10-base.conf", "tool pkg tool\n");
+    link_config_to_nowhere(&fixture, "90-extra.conf");
+    fixture.write("state/manifest", "tool|pkg|tool|\n");
+    fixture.write_executable(
+        "fakebin/sudo",
+        "#!/bin/sh\n[ \"$1\" = -n ] && shift\nexec \"$@\"\n",
+    );
+    fixture.write_executable("fakebin/apt-cache", "#!/bin/sh\necho 'Package: tool'\n");
+    fixture.write_executable("fakebin/dpkg-query", "#!/bin/sh\nexit 1\n");
+    fixture.write_executable(
+        "fakebin/apt-get",
+        "#!/bin/sh\necho \"$*\" >>\"$HOME/calls\"\n",
+    );
+    fs::create_dir_all(fixture.dir.join("home")).unwrap();
+
+    let output = run(fixture.command(["update"]).env("SHDEPS_PKG_MGR", "apt"));
+
+    let calls = fs::read_to_string(fixture.dir.join("home/calls")).unwrap_or_default();
+    assert!(calls.contains("install -y tool"), "{calls}{output:?}");
+}
+
+#[test]
+fn update_lets_a_conflict_wait_that_the_unreadable_file_may_settle() {
+    // The extra file switches `tool` off and lets `other` provide its command.
+    let fixture = fixture_with_extra(
+        "dangling-conf-conflict",
+        "tool pkg tool\nrest custom\n",
+        "tool pkg tool apt:NONE\nother custom tool\n",
+    );
+    fixture.write("conf/hooks.d/other.sh", MARKER_HOOK);
+    fixture.write("conf/hooks.d/rest.sh", MARKER_HOOK);
+    fixture.write_executable("fakebin/apt-get", "#!/bin/sh\nexit 1\n");
+    let update = || {
+        run(fixture
+            .command(["-v", "update"])
+            .env("SHDEPS_PKG_MGR", "apt"))
+    };
+    assert_success(&update());
+
+    take_extra_away(&fixture);
+    let output = update();
+
+    assert_eq!(text(&output.stderr).lines().count(), 1, "{output:?}");
+    assert!(
+        text(&output.stdout).contains("tool: left as it is until every config file can be read"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn update_judges_an_unresolved_github_method_before_it_asks_for_its_tools() {
+    let fixture = fixture_with_extra(
+        "dangling-conf-github",
+        "owner/tool github tool\nother custom\n",
+        "owner/tool custom tool\n",
+    );
+    fixture.write(
+        "conf/hooks.d/owner/tool.sh",
+        &MARKER_HOOK.replace("$1", "tool"),
+    );
+    fixture.write("conf/hooks.d/other.sh", MARKER_HOOK);
+    link_hook_programs(&fixture);
+    // `Fixture::command` provides a fake `curl`; here the host has none.
+    let update = || {
+        let mut command = fixture.command(["update"]);
+        let _ = fs::remove_file(fixture.dir.join("fakebin/curl"));
+        run(command.env("PATH", fixture.dir.join("fakebin")))
+    };
+    assert_success(&update());
+    fs::remove_file(fixture.dir.join("state/other-installed")).unwrap();
+
+    take_extra_away(&fixture);
+    let output = update();
+
+    assert!(
+        !text(&output.stderr).contains("missing required tools"),
+        "{output:?}"
+    );
+    assert!(
+        fixture.dir.join("state/other-installed").exists(),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn update_keeps_a_post_whose_hook_is_away_with_the_unreadable_file() {
+    let fixture = fixture_with_extra("dangling-conf-hook", "tool custom\n", "# only the hook\n");
+    let hook = fixture.dir.join("conf/hooks.d/tool.sh");
+    fixture.write(
+        "conf/hooks.d/tool.sh",
+        &format!("{MARKER_HOOK}\npost() {{ return 1; }}\n"),
+    );
+    let failed = run(&mut fixture.command(["update"]));
+    assert!(text(&failed.stderr).contains("tool: post hook failed"));
+
+    take_extra_away(&fixture);
+    fs::remove_file(&hook).unwrap();
+    std::os::unix::fs::symlink(fixture.dir.join("gone/tool.sh"), &hook).unwrap();
+    run(&mut fixture.command(["update"]));
+
+    put_extra_back(&fixture);
+    fixture.write("gone/tool.sh", MARKER_HOOK);
+    assert_success(&run(&mut fixture.command(["update"])));
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("state/tool-post")).unwrap(),
+        "post\n"
+    );
+}
+
+#[test]
+fn update_names_the_unreadable_file_also_when_it_ends_with_an_error() {
+    let fixture = Fixture::new("dangling-conf-and-error");
+    fixture.write("conf/10-base.conf", "tool custom\n");
+    let link = link_config_to_nowhere(&fixture, "90-extra.conf");
+    // A manifest that cannot be read ends the run.
+    fs::create_dir_all(fixture.dir.join("state/manifest")).unwrap();
+
+    let output = run(&mut fixture.command(["update"]));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = text(&output.stderr);
+    let lines = stderr.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2, "{output:?}");
+    assert!(lines[0].contains(link.to_str().unwrap()), "{output:?}");
+    assert!(lines[1].starts_with("error: "), "{output:?}");
+}
+
+#[test]
+fn update_names_the_unreadable_file_after_the_tools_that_failed() {
+    let fixture = Fixture::new("dangling-conf-and-failure");
+    fixture.write("conf/10-base.conf", "tool custom\n");
+    fixture.write(
+        "conf/hooks.d/tool.sh",
+        &format!("{MARKER_HOOK}\ninstall() {{ return 1; }}\n"),
+    );
+    let link = link_config_to_nowhere(&fixture, "90-extra.conf");
+
+    let output = run(&mut fixture.command(["update"]));
+
+    let stderr = text(&output.stderr);
+    let lines = stderr.lines().collect::<Vec<_>>();
+    assert!(lines[0].contains("failed   tool"), "{output:?}");
+    assert!(
+        lines.last().unwrap().contains(link.to_str().unwrap()),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn nested_update_keeps_what_the_outer_update_keeps() {
+    let fixture = Fixture::new("dangling-conf-nested");
+    fixture.write("conf/10-base.conf", "a custom\ntool custom tool\n");
+    fixture.write("conf/hooks.d/tool.sh", MARKER_HOOK);
+    fixture.write(
+        "conf/hooks.d/a.sh",
+        &format!(
+            "{MARKER_HOOK}\npost() {{ '{}' update >\"$SHDEPS_STATE_DIR/nested.log\" 2>&1 || :; }}\n",
+            env!("CARGO_BIN_EXE_shdeps")
+        ),
+    );
+    let link = link_config_to_nowhere(&fixture, "90-extra.conf");
+    let row = "tool|github:release|tool|/nonexistent/tool\n";
+    fixture.write("state/manifest", row);
+
+    let output = run(&mut fixture.command(["update"]));
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let nested = fs::read_to_string(fixture.dir.join("state/nested.log")).unwrap();
+    assert!(nested.contains(link.to_str().unwrap()), "{nested}");
+    assert!(!fixture.dir.join("state/tool-installed").exists());
+    assert!(
+        fs::read_to_string(fixture.dir.join("state/manifest"))
+            .unwrap()
+            .contains(row)
+    );
+}
+
+#[test]
+fn update_keeps_the_verdict_on_packages_it_did_not_look_at() {
+    // Health reads this record; without the row it would call a package that
+    // the manager does not offer "not installed" once the file is back.
+    let fixture = fixture_with_extra(
+        "dangling-conf-unavailable",
+        "base pkg base\n",
+        "extra pkg extra\n",
+    );
+    fixture.write_executable("fakebin/base", "#!/bin/sh\nexit 0\n");
+    fixture.write_executable("fakebin/sudo", "#!/bin/sh\nexit 0\n");
+    for tool in ["apt-get", "apt-cache", "dpkg", "dpkg-query"] {
+        fixture.write_executable(
+            format!("fakebin/{tool}"),
+            "#!/bin/sh\ncase \"$*\" in *base*) echo 'install ok installed'; exit 0 ;; esac\nexit 1\n",
+        );
+    }
+    let update = || run(fixture.command(["update"]).env("SHDEPS_PKG_MGR", "apt"));
+    let record = || fs::read_to_string(fixture.dir.join("state/pkg-unavailable"));
+    update();
+    let complete = record().unwrap();
+    assert!(complete.contains("extra\textra\n"), "{complete}");
+
+    take_extra_away(&fixture);
+    update();
+
+    assert_eq!(record().unwrap(), complete);
+}
+
 #[test]
 fn prune_without_config_or_tracked_deps_is_a_clean_no_op() {
     // A fresh or config-less host has nothing to protect; refusing there
