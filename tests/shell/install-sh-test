@@ -924,6 +924,24 @@ _assert_eq "release asset: preserves caller bearer variable" \
 _assert_eq "release asset: preserves caller URL variable" \
   caller-url-sentinel "$_api_url_escaped"
 
+# A download that stands still must end by itself, whichever call makes it.
+PATH="$_curl_stub_dir:$PATH" \
+  _curl_get "https://api.github.com/repos/o/r/releases/latest" "$_curl_stub_dir/out"
+PATH="$_curl_stub_dir:$PATH" _latest_release_tag o/r || true
+# The same request inside the transaction, whose supervision is not the point.
+# shellcheck disable=SC2030,SC2034,SC2329
+(
+  _shdeps_tx_active=1 _shdeps_tx_release_path="$_curl_stub_dir"
+  _install_transaction_run_to_file() { "${@:2}" >"$1"; }
+  PATH="$_curl_stub_dir:$PATH" _latest_release_tag o/r || true
+)
+_curl_calls=$(wc -l <"$SHDEPS_TEST_CURL_ARGV" | tr -d ' ')
+_curl_bounded=$(grep -c -- \
+  '^--connect-timeout 60 --speed-limit 1 --speed-time 60 -fsSL ' \
+  "$SHDEPS_TEST_CURL_ARGV" || true)
+_assert_eq "curl: every kind of request was made" 6 "$_curl_calls"
+_assert_eq "curl: every request has the stall limits" "$_curl_calls" "$_curl_bounded"
+
 unset SHDEPS_TEST_CURL_ARGV SHDEPS_TEST_CURL_STDIN
 rm -rf "$_curl_stub_dir"
 

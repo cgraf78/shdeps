@@ -447,6 +447,14 @@ the repository's current default branch. The failure stays a
 non-fatal warning and is recorded in
 `$SHDEPS_STATE_DIR/<owner>/<repo>.repo.pull-failure` until a refresh succeeds,
 which lets `shdeps health` report a checkout that has been stuck for a day.
+
+A Git transfer that stands still, where nothing arrives for 5 minutes, is
+ended; it is reported, for example as `fetch failed: nothing arrived for 5
+minutes`, the other dependencies go on, and the next check tries again. This
+holds for a clone, a fetch, and the self-update of a source checkout. A transfer that is only slow
+may take as long as it needs, and the limit does not count while `ssh` or Git
+asks for something in the terminal.
+
 When the fetch fails and origin is the configured GitHub HTTPS URL or its SSH
 form, shdeps retries once over the other transport and keeps that origin only
 if the retry fetched; otherwise origin is restored. The retry runs detached

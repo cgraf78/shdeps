@@ -188,6 +188,33 @@ pub(crate) fn run_subprocess(
 /// test that raises a real signal must not expose that latch to its neighbors.
 #[cfg(unix)]
 pub(crate) fn run_signal_boundary_subprocess(test_name: &str, child_env: &str) {
+    run_test_again(test_name, child_env, None);
+}
+
+/// Opens a terminal: the end of the one who types, and the one for a command.
+#[cfg(unix)]
+pub(crate) fn open_terminal() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty fills in both descriptors, which nobody else has.
+    unsafe {
+        let none = std::ptr::null_mut();
+        let made = libc::openpty(&mut master, &mut slave, none, none.cast(), none.cast());
+        assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    }
+}
+
+/// Runs a test again, alone, in a session of its own with a terminal.
+#[cfg(unix)]
+pub(crate) fn run_on_a_terminal(test_name: &str, child_env: &str) {
+    let (_master, slave) = open_terminal();
+    run_test_again(test_name, child_env, Some(slave));
+}
+
+#[cfg(unix)]
+fn run_test_again(test_name: &str, child_env: &str, terminal: Option<std::os::fd::OwnedFd>) {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -197,11 +224,14 @@ pub(crate) fn run_signal_boundary_subprocess(test_name: &str, child_env: &str) {
         .env(child_env, "1")
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    let mut child = crate::cancellation::spawn_owned(
-        &mut command,
-        crate::cancellation::Isolation::DetachedSession,
-        true,
-    )
+    let mut child = match terminal {
+        Some(terminal) => crate::cancellation::spawn_on_terminal(&mut command, terminal),
+        None => crate::cancellation::spawn_owned(
+            &mut command,
+            crate::cancellation::Isolation::DetachedSession,
+            true,
+        ),
+    }
     .unwrap();
     let started = Instant::now();
     // The subprocess runs a full signal-injection flow whose teardown scans

@@ -1,3 +1,4 @@
 [default]
 # The extension identifies in-toto attestation artifacts in release assets.
-extend-ignore-re = ['\.intoto\b']
+# `numer` is a field of `libc::mach_timebase_info`, in `src/stillness.rs`.
+extend-ignore-re = ['\.intoto\b', 'base\.numer']

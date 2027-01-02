@@ -24,6 +24,9 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
+#[cfg(unix)]
+use crate::stillness::Stillness;
+
 const SIGNAL_CLOSED: i32 = -1;
 // Preserve the timed-command runner's existing 250ms TERM grace. An outer
 // supervisor can apply its own longer fallback, so nested escalation remains
@@ -718,6 +721,65 @@ pub(crate) fn output_without_attribution(
     output_with_attribution(command, stdin_bytes, false)
 }
 
+/// Runs a command that talks to a remote like [`output`], until it stands still.
+/// Returns `None` when it was stopped for that.
+#[cfg(unix)]
+pub(crate) fn output_unless_still(
+    command: Command,
+    patience: Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    let asks = crate::process::controlling_terminal();
+    let mut stillness = Stillness::new(patience, asks);
+    supervise_output(command, None, true, |leader| stillness.ends(leader))
+}
+
+/// The processes below and including `leader`, each with whether it is one of
+/// Git. `None` when the process table cannot be read in time.
+#[cfg(unix)]
+pub(crate) fn command_processes(leader: u32) -> Option<Vec<(u32, bool)>> {
+    let rows = process_snapshot(Instant::now() + Duration::from_secs(5))?;
+    let mut pids = BTreeSet::from([leader]);
+    loop {
+        // Children can come before their parents in the table.
+        let found = pids.len();
+        for row in &rows {
+            if pids.contains(&row.ppid) {
+                pids.insert(row.pid);
+            }
+        }
+        if pids.len() == found {
+            break;
+        }
+    }
+    Some(
+        rows.iter()
+            .filter(|row| row.live && pids.contains(&row.pid))
+            .map(|row| (row.pid, is_git(row.pid)))
+            .collect(),
+    )
+}
+
+/// Whether the kernel's short name for `pid` is one of Git's programs.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_git(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/comm")).is_ok_and(|name| name.starts_with(b"git"))
+}
+
+#[cfg(target_vendor = "apple")]
+fn is_git(pid: u32) -> bool {
+    darwin_bsd_info(pid).is_some_and(|info| {
+        [info.pbi_comm[0], info.pbi_comm[1], info.pbi_comm[2]].map(|byte| byte as u8) == *b"git"
+    })
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
+))]
+fn is_git(_pid: u32) -> bool {
+    false
+}
+
 pub(crate) fn spawn_owned(
     command: &mut Command,
     isolation: Isolation,
@@ -750,6 +812,35 @@ fn spawn_owned_with_foreground(
         attribute_descendants,
         acquire_foreground,
         |_| Ok(()),
+    )
+}
+
+/// Starts a test's command in a session of its own that has `terminal`, which
+/// becomes its standard input too. Started in another way, it would be a stranger
+/// to the tests beside this one, which look at all children of the process.
+#[cfg(all(test, unix))]
+pub(crate) fn spawn_on_terminal(
+    command: &mut Command,
+    terminal: std::os::fd::OwnedFd,
+) -> std::io::Result<OwnedChild> {
+    use std::os::unix::process::CommandExt as _;
+
+    command.stdin(terminal);
+    spawn_owned_configured(
+        command,
+        Isolation::DetachedSession,
+        true,
+        false,
+        |command| {
+            // SAFETY: only an async-signal-safe call between fork and exec.
+            unsafe {
+                command.pre_exec(|| match libc::ioctl(0, libc::TIOCSCTTY as _, 0) {
+                    0.. => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                });
+            }
+            Ok(())
+        },
     )
 }
 
@@ -978,10 +1069,33 @@ fn write_available(
 }
 
 fn output_with_attribution(
-    mut command: Command,
+    command: Command,
     stdin_bytes: Option<&[u8]>,
     attribute_descendants: bool,
 ) -> std::io::Result<std::process::Output> {
+    supervise_output(command, stdin_bytes, attribute_descendants, |_| false)
+        .map(|output| output.expect("only a limit stops a command without an error"))
+}
+
+/// How long a command that was asked to end may take for it.
+const END_GRACE: Duration = Duration::from_secs(5);
+/// How long the helpers of such a command may take after it ended itself.
+const HELPERS_GRACE: Duration = Duration::from_secs(1);
+
+/// Runs the command until it ends, a signal arrives, or `ends`, which gets its
+/// PID, says that it must be stopped. That last case returns `None`.
+///
+/// Then only the command's own process group is ended, first asked and after a
+/// while forced. A connection that `ssh` left in the background for others to
+/// share has a group of its own: stopping this command must not break theirs,
+/// even when it keeps the output of this one open. Only a command that stays
+/// after that is ended with everything it started.
+fn supervise_output(
+    mut command: Command,
+    stdin_bytes: Option<&[u8]>,
+    attribute_descendants: bool,
+    mut ends: impl FnMut(u32) -> bool,
+) -> std::io::Result<Option<std::process::Output>> {
     use std::io::Read as _;
 
     command
@@ -1044,8 +1158,36 @@ fn output_with_attribution(
     }
     child.offer_foreground();
 
+    let mut asked_to_end: Option<Instant> = None;
+    #[cfg(unix)]
+    let mut force_at: Option<Instant> = None;
     let status = loop {
-        if received_signal().is_some() {
+        if asked_to_end.is_none() && ends(child.leader()) {
+            let now = Instant::now();
+            asked_to_end = Some(now);
+            #[cfg(unix)]
+            {
+                force_at = Some(now + END_GRACE);
+                child.ask_to_end();
+            }
+        }
+        #[cfg(unix)]
+        if let Some(at) = force_at {
+            let ended = child.leader_exited;
+            if ended {
+                force_at = Some(at.min(Instant::now() + HELPERS_GRACE));
+            }
+            if Instant::now() >= at && received_signal().is_none() {
+                if ended {
+                    // Whoever still has the output open is not of this group.
+                    child.end_group()?;
+                    return Ok(None);
+                }
+                let _ = signal_group(child.leader(), KILL_SIGNAL);
+            }
+        }
+        let stays = asked_to_end.is_some_and(|since| since.elapsed() >= 2 * END_GRACE);
+        if stays || received_signal().is_some() {
             // On Unix this synchronously closes the nonblocking pipe. No
             // writer thread or descriptor can outlive this function.
             #[cfg(unix)]
@@ -1083,6 +1225,9 @@ fn output_with_attribution(
                 };
             }
             stopped?;
+            if received_signal().is_none() {
+                return Ok(None);
+            }
             return Err(std::io::Error::other("interrupted by signal"));
         }
 
@@ -1117,12 +1262,29 @@ fn output_with_attribution(
 
         let output_drained =
             stdin_writer.is_none() && stdout_reader.is_finished() && stderr_reader.is_finished();
-        if output_drained {
-            if let Some(status) = child.wait_if_exited_and_output_drained()? {
-                break status;
-            }
+        let looked = if output_drained {
+            child.wait_if_exited_and_output_drained()
         } else {
-            let _ = child.exited()?;
+            child.exited().map(|_| None)
+        };
+        match looked {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            // A connection that it left behind may belong to nobody that is
+            // known here, which would be an error for a command that goes on.
+            // This one is over, and only its own group is to end.
+            #[cfg(unix)]
+            Err(_) if asked_to_end.is_some() && received_signal().is_none() => {
+                let until = Instant::now() + HELPERS_GRACE;
+                while !(stdout_reader.is_finished() && stderr_reader.is_finished())
+                    && Instant::now() < until
+                {
+                    let _ = activity.recv_timeout(OUTPUT_POLL);
+                }
+                child.end_group()?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         }
         if child.awaits_terminal() {
             child.offer_foreground();
@@ -1134,11 +1296,14 @@ fn output_with_attribution(
     let stdout = stdout?;
     let stderr = stderr?;
     check()?;
-    Ok(std::process::Output {
+    if asked_to_end.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(std::process::Output {
         status,
         stdout,
         stderr,
-    })
+    }))
 }
 
 // Joins one capture reader without letting a thread panic escape as success.
@@ -1475,6 +1640,8 @@ pub(crate) struct OwnedChild {
     #[cfg(unix)]
     next_observation: Instant,
     leader_exited: bool,
+    /// Shdeps itself has asked it to end.
+    asked_to_end: bool,
     cleanup_complete: bool,
 }
 
@@ -1515,8 +1682,33 @@ impl OwnedChild {
                     TRACK_POLL
                 },
             leader_exited: false,
+            asked_to_end: false,
             cleanup_complete: false,
         }
+    }
+
+    /// Ask the command's own process group to end.
+    #[cfg(unix)]
+    fn ask_to_end(&mut self) {
+        self.asked_to_end = true;
+        for signal in [TERMINATE_SIGNAL, libc::SIGCONT] {
+            let _ = signal_group(self.leader(), signal);
+        }
+    }
+
+    /// Force the command's own process group to end, collect the command, and
+    /// give up what else it may have started.
+    #[cfg(unix)]
+    fn end_group(&mut self) -> std::io::Result<()> {
+        if let Some(mut child) = self.child.take() {
+            // It has not been collected yet, so its number still belongs to
+            // this group.
+            let _ = signal_group(child.id(), KILL_SIGNAL);
+            wait_leader(&mut child, &mut self.boundary)?;
+        }
+        remember_members_for_reap(&self.boundary);
+        self.cleanup_complete = true;
+        self.release_foreground()
     }
 
     fn acquire_foreground(&mut self) {
@@ -1562,6 +1754,11 @@ impl OwnedChild {
         return self.awaits_terminal && !self.leader_exited;
         #[cfg(not(unix))]
         false
+    }
+
+    /// The PID of the child, which has not been collected yet.
+    pub(crate) fn leader(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
     }
 
     pub(crate) fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
@@ -1874,7 +2071,8 @@ impl OwnedChild {
     fn finish_wait(&mut self, result: std::io::Result<ExitStatus>) -> std::io::Result<ExitStatus> {
         if let Ok(status) = &result {
             if matches!(self.isolation, Isolation::ExactChild) {
-                record_child_signal(status, self.foreground_active());
+                let foreground = self.foreground_active() && !self.asked_to_end;
+                record_child_signal(status, foreground);
             }
             #[cfg(unix)]
             {
@@ -2023,10 +2221,15 @@ impl OwnedChild {
         &mut self,
         termination: Option<ObservedTermination>,
     ) -> std::io::Result<bool> {
+        let signal = observed_handled_signal(termination);
+        // The signal came from shdeps, not from the user's terminal.
+        if self.asked_to_end && signal == Some(TERMINATE_SIGNAL) {
+            return Ok(false);
+        }
         if self.foreground_active() {
             return Ok(true);
         }
-        if observed_handled_signal(termination).is_none() {
+        if signal.is_none() {
             return Ok(false);
         }
         let Some(foreground) = self.foreground.as_ref() else {

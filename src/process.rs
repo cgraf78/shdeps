@@ -56,6 +56,16 @@ pub struct Output {
 }
 
 impl Output {
+    /// What is left of a command that was stopped at its limit.
+    fn stopped() -> Self {
+        Self {
+            success: false,
+            timed_out: true,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+
     fn combined(&self) -> String {
         let mut output = self.stdout.clone();
         output.push_str(&self.stderr);
@@ -115,6 +125,14 @@ pub trait Runner {
     /// Runs `program` with `args`, optionally enforcing `timeout`.
     fn run(&self, program: &str, args: &[&str], timeout: Option<Duration>) -> io::Result<Output>;
 
+    /// Runs Git for a transfer: without a limit as long as it gets on, and able
+    /// to ask the user in a terminal. One that stands still for `patience` is
+    /// stopped and comes back as `timed_out`.
+    fn run_transfer(&self, args: &[&str], patience: Duration) -> io::Result<Output> {
+        let _ = patience;
+        self.run("git", args, None)
+    }
+
     /// Starts `program` once, discarding its output, to learn whether it can
     /// start here. Fakes allow everything unless a test models a failure.
     fn launch(&self, _program: &Path, _args: &[&str], _timeout: Duration) -> io::Result<Launch> {
@@ -171,6 +189,15 @@ impl Runner for Process {
 
     fn run(&self, program: &str, args: &[&str], timeout: Option<Duration>) -> io::Result<Output> {
         run(program, args, timeout)
+    }
+
+    #[cfg(unix)]
+    fn run_transfer(&self, args: &[&str], patience: Duration) -> io::Result<Output> {
+        let mut command = Command::new("git");
+        command.args(args);
+        cancellation::check()?;
+        let output = cancellation::output_unless_still(command, patience)?;
+        Ok(output.map_or_else(Output::stopped, convert_output))
     }
 
     fn launch(&self, program: &Path, args: &[&str], timeout: Duration) -> io::Result<Launch> {
@@ -972,8 +999,10 @@ mod tests {
     use std::fs;
     use std::io;
     use std::path::Path;
+    #[cfg(unix)]
+    use std::process::Command;
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
         Output, Process, Runner, command_path, dep_exists_with_versions, dep_version,
@@ -1668,6 +1697,258 @@ printf %s "$pid"; exit 1"#;
                  cleanup: state={state:?}"
             );
         }
+    }
+
+    /// A fetch from a remote behind a stand-in for `ssh`, whose shell code is
+    /// `transport`. It gets the folder of the test as `$dir`.
+    #[cfg(unix)]
+    fn fetch_through(name: &str, transport: &str) -> (std::path::PathBuf, Output, Duration) {
+        let dir = crate::test_support::temp_dir(name);
+        let path = dir.display();
+        let script = dir.join("ssh");
+        std::fs::write(
+            &script,
+            format!("dir='{path}'\necho $$ >\"$dir/pid\"\n{transport}\n"),
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let output = super::run("git", args, Some(Duration::from_secs(60))).unwrap();
+            assert!(output.success, "git {args:?}: {output:?}");
+        };
+        let (source, work) = (format!("{path}/source"), format!("{path}/work"));
+        git(&["init", "--quiet", "-b", "main", &source]);
+        // Bytes that do not get smaller when Git packs them.
+        let mut state = 1_u32;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        // Not every system tells of a smaller file before it is complete.
+        .take(800_000)
+        .collect();
+        std::fs::write(dir.join("source/large"), noise).unwrap();
+        git(&["-C", &source, "add", "large"]);
+        let who = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+        git(&[
+            &["-C", &source][..],
+            &who,
+            &["commit", "--quiet", "-m", "one"],
+        ]
+        .concat());
+        git(&["init", "--quiet", "-b", "main", &work]);
+        let url = format!("ssh://example.invalid{source}");
+        git(&["-C", &work, "remote", "add", "origin", &url]);
+        let ssh = format!("/bin/sh '{}'", script.display());
+        git(&["-C", &work, "config", "core.sshCommand", &ssh]);
+        git(&["-C", &work, "config", "ssh.variant", "ssh"]);
+        let started = Instant::now();
+        let output = Process
+            .run_transfer(&["-C", &work, "fetch", "--quiet"], Duration::from_secs(2))
+            .unwrap();
+        (dir, output, started.elapsed())
+    }
+
+    #[cfg(unix)]
+    fn runs(pid_file: &Path) -> bool {
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        let state = state_of(pid.trim());
+        // One that has ended can wait to be collected (`Z`).
+        !matches!(state, None | Some(b'Z' | b'X'))
+    }
+
+    /// The signal that ends a helper has been sent when the command returns, but
+    /// on a busy machine it can take a moment.
+    #[cfg(unix)]
+    fn assert_ended(pid_file: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while runs(pid_file) {
+            assert!(Instant::now() < deadline, "the connection still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The letter that `ps` shows, which not every Linux has installed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn state_of(pid: &str) -> Option<u8> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ")?.1.bytes().next()
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    fn state_of(pid: &str) -> Option<u8> {
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        output.stdout.trim_ascii().first().copied()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_transfer_that_stands_still_is_stopped_with_its_connection() {
+        let (dir, output, took) = fetch_through("transfer-still", "exec sleep 300");
+        assert!(output.timed_out && !output.success, "{output:?}");
+        assert!(took >= Duration::from_secs(2));
+        assert_ended(&dir.join("pid"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_connection_that_ignores_the_request_to_end_is_stopped_all_the_same() {
+        let (dir, output, took) = fetch_through(
+            "transfer-stubborn",
+            "trap '' TERM HUP; while :; do sleep 0.1; done",
+        );
+        assert!(output.timed_out, "{output:?}");
+        assert!(took < Duration::from_secs(30), "waited for {took:?}");
+        assert_ended(&dir.join("pid"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_slow_transfer_takes_longer_than_the_limit_and_finishes() {
+        let (dir, output, took) = fetch_through(
+            "transfer-slow",
+            "for command; do :; done\n\
+             sh -c \"$command\" | while count=$(dd bs=60000 count=1 2>/dev/null | tee /dev/fd/3 | wc -c)\n\
+             [ \"$count\" -gt 0 ]; do sleep 0.2; done 3>&1",
+        );
+        assert!(output.success && !output.timed_out, "{output:?}");
+        assert!(took > Duration::from_secs(2), "too fast to prove anything");
+        let work = dir.join("work");
+        let fetched = ["-C", work.to_str().unwrap(), "rev-parse", "origin/main"];
+        assert!(super::run("git", &fetched, None).unwrap().success);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_connection_gets_time_to_tidy_up_even_when_it_was_suspended() {
+        for (name, suspend) in [
+            ("transfer-tidy", ""),
+            ("transfer-tidy-job", "kill -STOP $$"),
+        ] {
+            let (dir, output, _) = fetch_through(
+                name,
+                &format!(
+                    "trap 'sleep 0.3; echo >\"$dir/tidied\"; exit' TERM\n\
+                     {suspend}\n\
+                     while :; do sleep 0.1; done"
+                ),
+            );
+            assert!(output.timed_out, "{output:?}");
+            assert!(dir.join("tidied").exists(), "{name}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stopping_a_transfer_on_a_terminal_is_no_interruption_by_the_user() {
+        const MARK: &str = "SHDEPS_TEST_TRANSFER_ON_A_TERMINAL";
+        if std::env::var_os(MARK).is_none() {
+            crate::test_support::run_on_a_terminal(
+                "process::tests::stopping_a_transfer_on_a_terminal_is_no_interruption_by_the_user",
+                MARK,
+            );
+            return;
+        }
+        assert!(super::controlling_terminal());
+        let _signals = crate::cancellation::Signals::install().unwrap();
+        let (_, output, _) = fetch_through("transfer-terminal", "exec sleep 300");
+        assert!(output.timed_out, "{output:?}");
+        // The other tools of the run still get their turn.
+        crate::cancellation::check().unwrap();
+        assert!(super::run("true", &[], None).unwrap().success);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_question_on_the_terminal_keeps_a_transfer() {
+        const MARK: &str = "SHDEPS_TEST_QUESTION_ON_A_TERMINAL";
+        if std::env::var_os(MARK).is_none() {
+            crate::test_support::run_on_a_terminal(
+                "process::tests::a_question_on_the_terminal_keeps_a_transfer",
+                MARK,
+            );
+            return;
+        }
+        let (_, output, took) = fetch_through(
+            "transfer-question",
+            "exec 9</dev/tty\nsleep 5\nexec 9<&-\nexit 7",
+        );
+        assert!(!output.timed_out, "ended after {took:?} during a question");
+        assert!(took >= Duration::from_secs(5));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_connection_that_nobody_knows_does_not_hide_why_a_transfer_was_stopped() {
+        const MARK: &str = "SHDEPS_TEST_TRANSFER_BESIDE_ANOTHER";
+        if std::env::var_os(MARK).is_none() {
+            crate::test_support::run_signal_boundary_subprocess(
+                "process::tests::a_connection_that_nobody_knows_does_not_hide_why_a_transfer_was_stopped",
+                MARK,
+            );
+            return;
+        }
+        let _signals = crate::cancellation::Signals::install().unwrap();
+        // With two commands at work, a process without the mark of either could
+        // be of each. `ssh` loses it when it writes its title over it.
+        let mut other = crate::cancellation::spawn_owned(
+            Command::new("sleep").arg("60"),
+            crate::cancellation::Isolation::ExactChild,
+            true,
+        )
+        .unwrap();
+        let (dir, output, _) = fetch_through(
+            "transfer-stranger",
+            "python3 -c 'import os, sys\n\
+             if os.fork(): os._exit(0)\n\
+             os.setsid()\n\
+             open(sys.argv[1], \"w\").write(str(os.getpid()))\n\
+             os.closerange(3, 1024)\n\
+             os.execve(\"/bin/sleep\", [\"sleep\", \"60\"], {})' \"$dir/shared\"\n\
+             while [ ! -s \"$dir/shared\" ]; do sleep 0.05; done\n\
+             exec sleep 300",
+        );
+        let survived = runs(&dir.join("shared"));
+        let went_on = !other.exited().unwrap_or(false);
+        let pid = std::fs::read_to_string(dir.join("shared")).unwrap();
+        // SAFETY: this signals the process that the test started.
+        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+        let _ = other.stop(libc::SIGKILL);
+        assert!(output.timed_out, "{output:?}");
+        assert_ended(&dir.join("pid"));
+        assert!(survived, "the shared connection was stopped too");
+        assert!(went_on, "the other command was stopped");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stopping_a_transfer_leaves_a_connection_that_others_share() {
+        // With `ControlMaster auto` the first `ssh` starts a process in the
+        // background, over which other transfers run too. It can keep the
+        // error output that it began with, but no other file.
+        let (dir, output, _) = fetch_through(
+            "transfer-shared",
+            "python3 -c 'import os, sys, time\n\
+             os.closerange(3, 1024)\n\
+             if os.fork(): os._exit(0)\n\
+             os.setsid()\n\
+             null = os.open(os.devnull, os.O_RDWR)\n\
+             for fd in range(2): os.dup2(null, fd)\n\
+             open(sys.argv[1], \"w\").write(str(os.getpid()))\n\
+             time.sleep(60)' \"$dir/shared\"\n\
+             while [ ! -s \"$dir/shared\" ]; do sleep 0.05; done\n\
+             exec sleep 300",
+        );
+        assert!(output.timed_out, "{output:?}");
+        assert_ended(&dir.join("pid"));
+        let shared = dir.join("shared");
+        let survived = runs(&shared);
+        let pid = std::fs::read_to_string(&shared).unwrap().parse().unwrap();
+        // SAFETY: this signals the process that the test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(survived, "the shared connection was stopped too");
     }
 
     #[test]
