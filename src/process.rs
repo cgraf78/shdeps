@@ -1751,12 +1751,25 @@ printf %s "$pid"; exit 1"#;
     #[cfg(unix)]
     fn runs(pid_file: &Path) -> bool {
         let pid = std::fs::read_to_string(pid_file).unwrap();
+        let state = state_of(pid.trim());
+        // One that has ended can wait to be collected (`Z`).
+        !matches!(state, None | Some(b'Z' | b'X'))
+    }
+
+    /// The letter that `ps` shows, which not every Linux has installed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn state_of(pid: &str) -> Option<u8> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ")?.1.bytes().next()
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    fn state_of(pid: &str) -> Option<u8> {
         let output = Command::new("ps")
-            .args(["-o", "stat=", "-p", pid.trim()])
+            .args(["-o", "stat=", "-p", pid])
             .output()
             .unwrap();
-        // One that has ended can wait to be collected (`Z`).
-        !matches!(output.stdout.trim_ascii().first(), None | Some(b'Z'))
+        output.stdout.trim_ascii().first().copied()
     }
 
     #[test]

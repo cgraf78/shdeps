@@ -168,18 +168,19 @@ fn work_of(pid: u32, git: bool) -> Option<Work> {
 /// macOS counts the bytes that a process writes to files, where Git puts most
 /// of what it receives, but not those that it reads from a connection.
 #[cfg(target_os = "macos")]
+// The `libc` crate refers to another crate for the unit of these times, which
+// is not worth one more dependency.
+#[allow(deprecated)]
 fn work_of(pid: u32, git: bool) -> Option<Work> {
     // SAFETY: both calls only fill the zeroed structures they are handed.
     let (usage, base) = unsafe {
         let mut usage: libc::rusage_info_v4 = std::mem::zeroed();
-        #[allow(deprecated)]
         let mut base: libc::mach_timebase_info = std::mem::zeroed();
         let read = libc::proc_pid_rusage(
             libc::c_int::try_from(pid).ok()?,
             libc::RUSAGE_INFO_V4,
             std::ptr::addr_of_mut!(usage).cast(),
         );
-        #[allow(deprecated)]
         if read != 0 || libc::mach_timebase_info(&mut base) != 0 {
             return None;
         }
