@@ -73,6 +73,8 @@ mod standalone_layout;
 mod start_failure;
 pub mod state;
 pub mod status;
+#[cfg(unix)]
+mod stillness;
 #[cfg(test)]
 mod test_support;
 pub mod tool_version;

@@ -21,6 +21,7 @@ use crate::process::Runner;
 use crate::release_artifact::{self, Pair};
 use crate::release_stage;
 use crate::runtime::Env;
+use crate::update_repo::TRANSFER_PATIENCE;
 
 /// Decision after applying release-selection rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,12 +90,14 @@ pub enum Outcome {
     Unsupported,
     /// The checkout is dirty, so it was intentionally left untouched.
     DirtySkipped,
-    /// A clean checkout ran `git pull --ff-only --quiet` successfully.
+    /// A clean checkout fetched its upstream and is fast-forwarded to it.
     Pulled,
     /// The checkout moved forward, but rebuilding the Rust binary failed.
     BuildFailed,
     /// The pull failed non-destructively; the existing checkout remains usable.
     PullFailed,
+    /// The download stood still and was ended; the checkout is as it was.
+    PullStopped,
 }
 
 /// Summary returned by self-update code.
@@ -203,12 +206,22 @@ impl fmt::Display for ReleaseArchiveFailure {
 impl std::error::Error for ReleaseArchiveFailure {}
 
 impl Summary {
+    /// Whether the check came to an end. One that did not is repeated by the
+    /// next update, however recent it is.
+    #[must_use]
+    pub const fn checked(&self) -> bool {
+        !matches!(self.outcome, Outcome::DirtySkipped | Outcome::PullStopped)
+    }
+
     /// Returns the command's compatibility exit code for this outcome.
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
         match self.outcome {
             Outcome::Unsupported => 1,
-            Outcome::DirtySkipped | Outcome::Pulled | Outcome::PullFailed => 0,
+            Outcome::DirtySkipped
+            | Outcome::Pulled
+            | Outcome::PullFailed
+            | Outcome::PullStopped => 0,
             Outcome::BuildFailed => 1,
         }
     }
@@ -314,6 +327,10 @@ pub fn select_archive(
 
 /// Runs the source-checkout portion of `shdeps self-update`.
 pub fn source_checkout(dir: &Path, runner: &impl Runner) -> Result<Summary> {
+    source_checkout_within(dir, runner, TRANSFER_PATIENCE)
+}
+
+fn source_checkout_within(dir: &Path, runner: &impl Runner, patience: Duration) -> Result<Summary> {
     cancellation::check()?;
     if !dir.join(".git").is_dir() {
         return Ok(Summary {
@@ -343,20 +360,10 @@ pub fn source_checkout(dir: &Path, runner: &impl Runner) -> Result<Summary> {
         });
     }
 
-    let pull = runner.run(
-        "git",
-        &[
-            "-C",
-            &dir.display().to_string(),
-            "pull",
-            "--ff-only",
-            "--quiet",
-        ],
-        None,
-    )?;
+    let outcome = pull(dir, runner, patience)?;
     cancellation::check()?;
 
-    if pull.success && !ensure_source_binary_current(dir, runner)? {
+    if outcome == Outcome::Pulled && !ensure_source_binary_current(dir, runner)? {
         return Ok(Summary {
             dir: dir.to_path_buf(),
             outcome: Outcome::BuildFailed,
@@ -366,17 +373,67 @@ pub fn source_checkout(dir: &Path, runner: &impl Runner) -> Result<Summary> {
 
     Ok(Summary {
         dir: dir.to_path_buf(),
-        outcome: if pull.success {
-            Outcome::Pulled
-        } else {
-            // Bash warns but returns success after a failed pull because the
-            // existing checkout is still the active, usable implementation.
-            // Preserve that non-destructive bias; release-mode rollback will
-            // use stricter failure handling when it lands.
-            Outcome::PullFailed
-        },
+        // Bash warns but returns success after a failed pull because the
+        // existing checkout is still the active, usable implementation.
+        // Preserve that non-destructive bias; release-mode rollback will
+        // use stricter failure handling when it lands.
+        outcome,
         relink_extras: true,
     })
+}
+
+/// `git pull --ff-only --quiet` in two halves: a download, which is ended when
+/// it stands still for `patience`, and a merge, which never is. A merge that is
+/// ended can leave files deleted, and a dirty checkout is not updated any more.
+fn pull(dir: &Path, runner: &impl Runner, patience: Duration) -> Result<Outcome> {
+    let target = dir.display().to_string();
+    let git = |args: &[&str]| runner.run("git", &[&["-C", &target], args].concat(), None);
+    let transfer =
+        |args: &[&str]| runner.run_transfer(&[&["-C", &target], args].concat(), patience);
+
+    let fetched = transfer(&["fetch", "--quiet"])?;
+    if fetched.timed_out {
+        return Ok(Outcome::PullStopped);
+    }
+    let Some(tip) = fetched.success.then(|| fetched_tip(dir)).flatten() else {
+        return Ok(Outcome::PullFailed);
+    };
+
+    // A partial clone fetches a file only when something reads it, which would
+    // be the merge. A comparison reads the same files and changes nothing. With
+    // a sparse checkout it would also read files that nobody checks out.
+    let settings = r"^(extensions\.partialclone|remote\..*\.promisor)$";
+    let partial = || git(&["config", "--get-regexp", settings]).is_ok_and(|output| output.success);
+    let sparse = || {
+        git(&["config", "--bool", "core.sparseCheckout"])
+            .is_ok_and(|output| output.stdout.trim() == "true")
+    };
+    if partial() && !sparse() {
+        let compare = ["diff", "--no-ext-diff", "--no-textconv", "--shortstat"];
+        if transfer(&[&compare[..], &["HEAD", &tip]].concat())?.timed_out {
+            return Ok(Outcome::PullStopped);
+        }
+    }
+
+    cancellation::check()?;
+    let merged = git(&["merge", "--ff-only", "--quiet", &tip])?;
+    Ok(if merged.success {
+        Outcome::Pulled
+    } else {
+        Outcome::PullFailed
+    })
+}
+
+/// The commit that the last fetch brought for the current branch, chosen as
+/// `git pull` does. None without an upstream or with several.
+fn fetched_tip(dir: &Path) -> Option<String> {
+    let fetched = fs::read_to_string(dir.join(".git/FETCH_HEAD")).ok()?;
+    let mut tips = fetched.lines().filter_map(|line| {
+        let (commit, rest) = line.split_once('\t')?;
+        rest.starts_with('\t').then_some(commit)
+    });
+    let tip = tips.next()?;
+    tips.next().is_none().then(|| tip.to_owned())
 }
 
 fn ensure_source_binary_current(dir: &Path, runner: &impl Runner) -> Result<bool> {
@@ -814,15 +871,15 @@ mod tests {
 
     use super::{
         ArchiveDecision, Outcome, ReleaseArchiveFailure, ReleaseArchiveOutcome, ReleaseDecision,
-        Target, artifact_platform_from_pair, release_archive, select_archive, select_release,
-        source_checkout, target,
+        Target, artifact_platform_from_pair, fetched_tip, release_archive, select_archive,
+        select_release, source_checkout, source_checkout_within, target,
     };
     use crate::checksum;
     use crate::github::{Asset, Release};
     use crate::http::Client;
     use crate::install_metadata::{Metadata, Method, write};
     use crate::launch_probe::{Approval, Obstacle, Record};
-    use crate::process::{Launch, Output, Runner, Verdict};
+    use crate::process::{Launch, Output, Process, Runner, Verdict};
     use crate::release_artifact::Pair;
     use crate::runtime::Env;
     use crate::start_failure::{Kind, StartFailure};
@@ -838,6 +895,24 @@ mod tests {
     }
 
     impl FakeRunner {
+        /// A fetch that brings a commit for the branch, and the merge of it.
+        fn with_pull(self, dir: &Path) -> Self {
+            fs::write(
+                dir.join(".git/FETCH_HEAD"),
+                "feed\tnot-for-merge\tbranch 'next' of example\n\
+                 cafe\t\tbranch 'main' of example\n",
+            )
+            .unwrap();
+            let target = dir.display().to_string();
+            self.with_output("git", ["-C", &target, "fetch", "--quiet"], true, "")
+                .with_output(
+                    "git",
+                    ["-C", &target, "merge", "--ff-only", "--quiet", "cafe"],
+                    true,
+                    "",
+                )
+        }
+
         fn with_output<const N: usize>(
             mut self,
             program: &str,
@@ -966,18 +1041,7 @@ mod tests {
                 true,
                 "",
             )
-            .with_output(
-                "git",
-                [
-                    "-C",
-                    &dir.display().to_string(),
-                    "pull",
-                    "--ff-only",
-                    "--quiet",
-                ],
-                true,
-                "",
-            );
+            .with_pull(&dir);
 
         let summary = source_checkout(&dir, &runner).unwrap();
 
@@ -1003,18 +1067,7 @@ mod tests {
                 true,
                 "",
             )
-            .with_output(
-                "git",
-                [
-                    "-C",
-                    &dir.display().to_string(),
-                    "pull",
-                    "--ff-only",
-                    "--quiet",
-                ],
-                true,
-                "",
-            )
+            .with_pull(&dir)
             .with_output(
                 "git",
                 [
@@ -1058,18 +1111,7 @@ mod tests {
                 true,
                 "",
             )
-            .with_output(
-                "git",
-                [
-                    "-C",
-                    &dir.display().to_string(),
-                    "pull",
-                    "--ff-only",
-                    "--quiet",
-                ],
-                true,
-                "",
-            )
+            .with_pull(&dir)
             .with_output(
                 "git",
                 [
@@ -1128,13 +1170,7 @@ mod tests {
             )
             .with_output(
                 "git",
-                [
-                    "-C",
-                    &dir.display().to_string(),
-                    "pull",
-                    "--ff-only",
-                    "--quiet",
-                ],
+                ["-C", &dir.display().to_string(), "fetch", "--quiet"],
                 false,
                 "",
             );
@@ -1144,6 +1180,114 @@ mod tests {
         assert_eq!(summary.outcome, Outcome::PullFailed);
         assert_eq!(summary.exit_code(), 0);
         assert!(summary.relink_extras);
+    }
+
+    #[test]
+    fn pull_needs_exactly_one_branch_to_merge() {
+        let dir = checkout("pull-heads");
+        let tip = |fetched: &str| {
+            fs::write(dir.join(".git/FETCH_HEAD"), fetched).unwrap();
+            fetched_tip(&dir)
+        };
+        assert_eq!(tip(""), None);
+        assert_eq!(tip("feed\tnot-for-merge\tbranch 'next' of x\n"), None);
+        assert_eq!(tip("cafe\t\tbranch 'main' of x\n").as_deref(), Some("cafe"));
+        assert_eq!(tip("cafe\t\tbranch 'a' of x\nfeed\t\t'b' of x\n"), None);
+    }
+
+    /// A checkout made with `options`, one commit behind its source, which it
+    /// reaches through a stand-in for `ssh`. That one answers while the file
+    /// `answers` has a line for each connection.
+    #[cfg(unix)]
+    fn outdated_checkout(name: &str, options: &[&str]) -> (PathBuf, PathBuf) {
+        let dir = temp_dir(name);
+        let git = |args: &[&str]| {
+            let who = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+            let args = [&who[..], args].concat();
+            let output = Process.run("git", &args, None).unwrap();
+            assert!(output.success, "git {args:?}: {output:?}");
+        };
+        let path = |name: &str| dir.join(name).display().to_string();
+        let (source, work) = (path("source"), path("work"));
+        git(&["init", "--quiet", "-b", "main", &source]);
+        for setting in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+            git(&["-C", &source, "config", setting, "true"]);
+        }
+        for text in ["one", "two"] {
+            fs::write(dir.join("source/file"), text).unwrap();
+            git(&["-C", &source, "add", "file"]);
+            git(&["-C", &source, "commit", "--quiet", "-m", text]);
+            if text == "one" {
+                let url = format!("file://{source}");
+                git(&[&["clone", "--quiet"][..], options, &[&url, &work]].concat());
+            }
+        }
+        fs::write(
+            dir.join("ssh"),
+            format!(
+                "cd '{}'\n\
+                 [ -s answers ] || exec sleep 300\n\
+                 sed 1d answers >left && mv left answers\n\
+                 for command; do :; done\n\
+                 exec sh -c \"$command\"\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let ssh = format!("/bin/sh '{}'", path("ssh"));
+        git(&["-C", &work, "config", "core.sshCommand", &ssh]);
+        git(&["-C", &work, "config", "ssh.variant", "ssh"]);
+        let url = format!("ssh://example.invalid{source}");
+        git(&["-C", &work, "remote", "set-url", "origin", &url]);
+        (dir.join("work"), dir.join("answers"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_update_that_stands_still_ends_and_the_next_one_completes() {
+        // (a full clone, silent at once) and (a partial one, silent when the
+        // files of the fetched commit are asked for)
+        for (options, answered) in [(&[][..], ""), (&["--filter=blob:none"][..], "fetch\n")] {
+            let (work, answers) = outdated_checkout("self-update-still", options);
+            fs::write(&answers, answered).unwrap();
+            let update =
+                || source_checkout_within(&work, &Process, Duration::from_secs(2)).unwrap();
+            let file = || fs::read_to_string(work.join("file")).unwrap();
+
+            let stopped = update();
+            assert_eq!(stopped.outcome, Outcome::PullStopped, "{options:?}");
+            assert!(!stopped.checked(), "the next update must try again");
+            assert_eq!(file(), "one");
+
+            fs::write(&answers, "fetch\nfiles\nmore\n").unwrap();
+            let pulled = update();
+            assert_eq!(pulled.outcome, Outcome::Pulled, "{options:?}");
+            assert!(pulled.checked());
+            assert_eq!(file(), "two");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_update_of_a_sparse_partial_clone_leaves_out_what_is_not_checked_out() {
+        let (work, answers) =
+            outdated_checkout("self-update-sparse", &["--filter=blob:none", "--sparse"]);
+        let target = work.to_str().unwrap();
+        let set = [
+            "-C",
+            target,
+            "sparse-checkout",
+            "set",
+            "--no-cone",
+            "/other",
+        ];
+        assert!(Process.run("git", &set, None).unwrap().success);
+        fs::write(&answers, "fetch\n").unwrap();
+
+        let update = source_checkout_within(&work, &Process, Duration::from_secs(2)).unwrap();
+
+        assert_eq!(update.outcome, Outcome::Pulled);
+        assert!(!work.join("file").exists());
     }
 
     #[test]

@@ -3378,7 +3378,14 @@ printf '%s\n' "$*" >>"$SHDEPS_TEST_GIT_LOG"
 case "${1:-}:${3:-}" in
   -C:status)
     ;;
-  -C:pull)
+  -C:fetch)
+    printf 'cafe\t\tbranch main of example\n' >"$2/.git/FETCH_HEAD"
+    ;;
+  -C:config)
+    exit 1
+    ;;
+  -C:merge)
+    [ "$*" = "-C $2 merge --ff-only --quiet cafe" ]
     ;;
   *)
     printf 'unexpected git call: %s\n' "$*" >&2
@@ -3446,7 +3453,14 @@ case "${1:-}:${3:-}" in
       printf ' M src/lib.rs\n'
     fi
     ;;
-  -C:pull)
+  -C:fetch)
+    printf 'cafe\t\tbranch main of example\n' >"$2/.git/FETCH_HEAD"
+    ;;
+  -C:config)
+    exit 1
+    ;;
+  -C:merge)
+    [ "$*" = "-C $2 merge --ff-only --quiet cafe" ]
     ;;
   *)
     printf 'unexpected git call: %s\n' "$*" >&2
@@ -12246,7 +12260,7 @@ fn count_git_pulls(log: &Path) -> usize {
     fs::read_to_string(log)
         .unwrap_or_default()
         .lines()
-        .filter(|line| line.contains(" pull --ff-only --quiet"))
+        .filter(|line| line.contains(" merge --ff-only --quiet"))
         .count()
 }
 

@@ -2452,6 +2452,7 @@ mod tests {
     use crate::runtime::Roots;
     use crate::stamp;
     use crate::start_failure::Kind as StartFailureKind;
+    use crate::update_repo::TRANSFER_PATIENCE;
     use crate::update_transition;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16232,9 +16233,95 @@ version() { printf 'saw-pkg\n'; }
         );
         assert_eq!(
             runner.timeouts_for("git", ["-C", dir, "fetch", "--quiet"]),
-            [None, Some(Duration::from_secs(600))],
-            "the fallback fetch must be bounded so it runs off the terminal"
+            [Some(TRANSFER_PATIENCE), Some(Duration::from_secs(600))],
+            "the fallback fetch has a limit in all, so that it runs off the terminal"
         );
+    }
+
+    #[test]
+    fn update_github_repo_fetch_that_stands_still_is_named_and_not_tried_over_ssh() {
+        let fixture = Fixture::new("repo-fetch-still");
+        fixture.write_lib();
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+        let (install_dir, installed) = managed_checkout(&fixture, "owner/tool");
+        let dir = install_dir.to_str().unwrap();
+        let runner = FakeRunner::default()
+            .with_success("git", ["-C", dir, "rev-parse", "HEAD"], "head\n")
+            .with_stopped("git", ["-C", dir, "fetch", "--quiet"]);
+
+        let summary = run(
+            &[parse_entry("owner/tool|github:repo|tool|-|-", None)],
+            &installed,
+            &fixture.context(&manifest_path, &runner, "apt"),
+            Options::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            summary.items[0].detail,
+            "pull failed (fetch failed: nothing arrived for 5 minutes)"
+        );
+        let calls = runner.calls();
+        let other = |call: &String| {
+            ["set-url\0origin", "ls-remote", "merge"]
+                .iter()
+                .any(|word| call.contains(word))
+        };
+        assert!(!calls.iter().any(other), "{calls:?}");
+        assert_eq!(
+            runner.timeouts_for("git", ["-C", dir, "fetch", "--quiet"]),
+            [Some(TRANSFER_PATIENCE)]
+        );
+        assert!(
+            !crate::stamp::remote_path(&fixture.roots.state_dir, "owner/tool", "repo").exists(),
+            "the next run must try again"
+        );
+    }
+
+    #[test]
+    fn update_github_repo_clone_that_stands_still_leaves_nothing_and_is_named() {
+        let fixture = Fixture::new("repo-clone-still");
+        fixture.write_lib();
+        let manifest_path = manifest::path(&fixture.roots.state_dir);
+        let install_dir = fixture.roots.install_dir.join("owner/tool");
+        let clone_tmp = fixture
+            .roots
+            .install_dir
+            .join(format!("owner/tool.tmp.{}", std::process::id()));
+        let clone = [
+            "clone",
+            "--depth",
+            "1",
+            "https://github.com/owner/tool",
+            clone_tmp.to_str().unwrap(),
+        ];
+        let runner = FakeRunner::default()
+            .with_command("git")
+            // Git has begun the clone when it is stopped.
+            .with_stopped("git", clone)
+            .with_created_dir("git", clone, clone_tmp.join(".git"));
+
+        let summary = run(
+            &[parse_entry("owner/tool|github:repo|tool|-|-", None)],
+            &manifest::Manifest::default(),
+            &fixture.context(&manifest_path, &runner, "apt"),
+            Options::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            summary.items[0].detail,
+            "clone failed: nothing arrived for 5 minutes"
+        );
+        assert!(!install_dir.exists());
+        assert!(!clone_tmp.exists());
+        let clones = runner.calls();
+        let clones = clones
+            .iter()
+            .filter(|call| call.contains("\0clone\0"))
+            .count();
+        assert_eq!(clones, 1, "a second try over SSH would only wait again");
+        assert_eq!(runner.timeouts_for("git", clone), [Some(TRANSFER_PATIENCE)]);
     }
 
     #[test]
@@ -16814,6 +16901,24 @@ version() { printf 'saw-pkg\n'; }
             self
         }
 
+        /// A transfer that stood still and was stopped.
+        fn with_stopped(
+            mut self,
+            program: &str,
+            args: impl IntoIterator<Item = impl AsRef<str>>,
+        ) -> Self {
+            self.push_output(
+                key(program, args),
+                Output {
+                    success: false,
+                    timed_out: true,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+            );
+            self
+        }
+
         /// A managed checkout refresh that fetches and fast-forwards.
         fn with_refresh(self, install_dir: &Path) -> Self {
             let dir = install_dir.to_str().unwrap();
@@ -16893,6 +16998,11 @@ version() { printf 'saw-pkg\n'; }
                 .cloned()
                 .or_else(|| self.commands.contains(command).then(|| command.into()))
                 .or_else(|| (command == "git").then(|| host_command_path("git")))
+        }
+
+        /// Recorded with its limit, which [`Self::run`] does not have.
+        fn run_transfer(&self, args: &[&str], patience: Duration) -> io::Result<Output> {
+            self.run("git", args, Some(patience))
         }
 
         fn run(

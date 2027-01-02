@@ -635,20 +635,25 @@ fn install_fresh(
         fs::create_dir_all(parent)?;
     }
 
-    let cloned = clone_repo(context.runner, url, &clone_tmp)
-        || repo::ssh_fallback(url)
-            .as_deref()
-            .is_some_and(|fallback| clone_repo(context.runner, fallback, &clone_tmp));
+    let mut cloned = clone_repo(context.runner, url, &clone_tmp);
+    if cloned == Cloned::No {
+        if let Some(fallback) = repo::ssh_fallback(url) {
+            cloned = clone_repo(context.runner, &fallback, &clone_tmp);
+        }
+    }
     if let Err(error) = cancellation::check() {
         remove_any(&clone_tmp)?;
         return Err(error.into());
     }
-    if !cloned || !clone_tmp.is_dir() {
+    if cloned != Cloned::Yes || !clone_tmp.is_dir() {
         remove_any(&clone_tmp)?;
         return Ok(Item::failed(
             entry.name.clone(),
             ItemReason::InstallFailed,
-            "clone failed",
+            match cloned {
+                Cloned::Stopped => format!("clone failed: {}", nothing_arrived()),
+                _ => "clone failed".to_owned(),
+            },
         ));
     }
 
@@ -1350,6 +1355,18 @@ fn received_from_upstream(action: &str) -> bool {
             })
 }
 
+/// How long the clone or fetch of a managed checkout may stand still. Such a
+/// checkout is shallow, and several are fetched at once.
+pub(crate) const TRANSFER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Why a transfer was stopped after [`TRANSFER_PATIENCE`].
+pub(crate) fn nothing_arrived() -> String {
+    format!(
+        "nothing arrived for {} minutes",
+        TRANSFER_PATIENCE.as_secs() / 60
+    )
+}
+
 /// Fetches the checkout's upstream, retrying once over the other GitHub
 /// transport. The reported failure is always the current origin's: that is
 /// the remote the checkout keeps using, so it is the one to act on.
@@ -1358,9 +1375,20 @@ fn fetch(
     dir: &Path,
     configured_url: &str,
 ) -> std::result::Result<(), stale_remote::Failure> {
-    let primary = git_output(runner, dir, &["fetch", "--quiet"]);
+    let target = dir.display().to_string();
+    let primary = runner
+        .run_transfer(&["-C", &target, "fetch", "--quiet"], TRANSFER_PATIENCE)
+        .ok();
     if primary.as_ref().is_some_and(|output| output.success) {
         return Ok(());
+    }
+    // The network is the problem, not the kind of connection: another try
+    // would only wait again, and origin would stay on what it found.
+    if primary.as_ref().is_some_and(|output| output.timed_out) {
+        return Err(stale_remote::Failure::new(
+            stale_remote::Reason::Fetch,
+            &nothing_arrived(),
+        ));
     }
     if fetch_via_alternate_origin(runner, dir, configured_url) {
         return Ok(());
@@ -2073,12 +2101,22 @@ fn set_push_url(runner: &impl Runner, install_dir: &Path, url: &str) -> bool {
     .is_some_and(|output| output.success)
 }
 
-fn clone_repo(runner: &impl Runner, url: &str, target: &Path) -> bool {
+/// How [`clone_repo`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cloned {
+    Yes,
+    No,
+    /// Stopped, because it stood still.
+    Stopped,
+}
+
+fn clone_repo(runner: &impl Runner, url: &str, target: &Path) -> Cloned {
     let target = target.display().to_string();
-    runner
-        .run("git", &["clone", "--depth", "1", url, &target], None)
-        .ok()
-        .is_some_and(|output| output.success)
+    match runner.run_transfer(&["clone", "--depth", "1", url, &target], TRANSFER_PATIENCE) {
+        Ok(output) if output.success => Cloned::Yes,
+        Ok(output) if output.timed_out => Cloned::Stopped,
+        _ => Cloned::No,
+    }
 }
 
 fn git(runner: &impl Runner, dir: &Path, args: &[&str]) -> Option<crate::process::Output> {

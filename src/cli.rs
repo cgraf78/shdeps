@@ -1053,7 +1053,7 @@ where
         Target::SourceCheckout => match self_update::source_checkout(&dir, &Process) {
             Ok(summary) => {
                 crate::cancellation::check()?;
-                if summary.outcome != Outcome::DirtySkipped {
+                if summary.checked() {
                     touch_self_update_stamp(&stamp_path, update_options.now, options, stderr)?;
                 }
                 crate::cancellation::check()?;
@@ -3355,6 +3355,9 @@ where
             "shdeps: self-update failed (git pull --ff-only failed)"
         )?;
     }
+    if summary.outcome == Outcome::PullStopped {
+        writeln!(stderr, "shdeps: {}", self_update_stopped())?;
+    }
     Ok(())
 }
 
@@ -3425,6 +3428,13 @@ fn self_update_kept(tag: &str, obstacle: &Obstacle) -> String {
     )
 }
 
+fn self_update_stopped() -> String {
+    format!(
+        "self-update stopped: {}",
+        crate::update_repo::nothing_arrived()
+    )
+}
+
 fn write_update_source_self_update_result<E>(
     summary: &self_update::Summary,
     verbose: bool,
@@ -3433,11 +3443,17 @@ fn write_update_source_self_update_result<E>(
 where
     E: Write,
 {
+    // The user waited for it, so say why.
+    if summary.outcome == Outcome::PullStopped {
+        writeln!(stderr, "warning: {}", self_update_stopped())?;
+        return Ok(());
+    }
     if !verbose {
         return Ok(());
     }
 
     match summary.outcome {
+        Outcome::PullStopped => {}
         Outcome::Unsupported => {
             writeln!(
                 stderr,
@@ -3789,6 +3805,23 @@ mod tests {
         };
         let counts = super::update_counts(&summary, 1);
         assert_eq!((counts.failed, counts.current), (1, 1));
+    }
+
+    #[test]
+    fn a_self_update_that_stood_still_is_always_named() {
+        let summary = super::self_update::Summary {
+            dir: std::path::PathBuf::from("/install/shdeps"),
+            outcome: super::Outcome::PullStopped,
+            relink_extras: true,
+        };
+        let mut stderr = Vec::new();
+        super::write_update_source_self_update_result(&summary, false, &mut stderr).unwrap();
+        super::write_source_self_update(&summary, &mut stderr).unwrap();
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "warning: self-update stopped: nothing arrived for 5 minutes\n\
+             shdeps: self-update stopped: nothing arrived for 5 minutes\n"
+        );
     }
 
     #[test]

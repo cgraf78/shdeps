@@ -33,6 +33,14 @@ SHDEPS_BIN="${SHDEPS_BIN:-$HOME/.local/bin/shdeps}"
 SHDEPS_LUA_DIR="${SHDEPS_LUA_DIR:-$HOME/.local/lib/shdeps}"
 _SHDEPS_INSTALL_PROPAGATION_MESSAGE=""
 
+# curl waits forever for an answer that never comes, which would hold up an
+# unattended bootstrap. These end a transfer that stands still for a minute, not
+# one that is slow. They are wider than `CURL_STALL_ARGS` in src/http.rs, which
+# tries again: here it would be the end of the installation. There is no
+# `--retry`, because curl would then sleep for as long as a busy server asks for
+# in `Retry-After`, and that wait has no limit.
+_SHDEPS_CURL_STALL_ARGS=(--connect-timeout 60 --speed-limit 1 --speed-time 60)
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -622,14 +630,14 @@ _curl_get() {
           'user-agent = "shdeps"' \
           'header = "Accept: application/vnd.github+json"' \
           "header = \"Authorization: Bearer $_token_escaped\""
-        _install_run_with_input "$config" curl -fsSL --config - -o "$out"
+        _install_run_with_input "$config" curl "${_SHDEPS_CURL_STALL_ARGS[@]}" -fsSL --config - -o "$out"
         return
       fi
       # No token: a plain header on argv is harmless (nothing secret).
-      _install_run curl -fsSL -A shdeps -H "Accept: application/vnd.github+json" -o "$out" "$url"
+      _install_run curl "${_SHDEPS_CURL_STALL_ARGS[@]}" -fsSL -A shdeps -H "Accept: application/vnd.github+json" -o "$out" "$url"
       ;;
     *)
-      _install_run curl -fsSL -A shdeps -o "$out" "$url"
+      _install_run curl "${_SHDEPS_CURL_STALL_ARGS[@]}" -fsSL -A shdeps -o "$out" "$url"
       ;;
   esac
 }
@@ -714,7 +722,7 @@ _curl_get_release_asset() {
     'user-agent = "shdeps"' \
     'header = "Accept: application/octet-stream"' \
     "header = \"Authorization: Bearer $_bearer_token_escaped\""
-  _install_run_with_input "$config" curl -fsSL --config - -o "$out"
+  _install_run_with_input "$config" curl "${_SHDEPS_CURL_STALL_ARGS[@]}" -fsSL --config - -o "$out"
 }
 
 # Escape a value for inclusion inside a `"..."`-quoted curl
@@ -849,7 +857,7 @@ _latest_release_tag() {
   # installs without requiring `gh`, JSON parsing, or a token.
   if [[ "${_shdeps_tx_active:-0}" -eq 1 ]]; then
     output="$_shdeps_tx_release_path/latest-url"
-    if ! _install_run_to_file "$output" curl -fsSL -A shdeps -o /dev/null \
+    if ! _install_run_to_file "$output" curl "${_SHDEPS_CURL_STALL_ARGS[@]}" -fsSL -A shdeps -o /dev/null \
       -w '%{url_effective}' "https://github.com/$repo/releases/latest"; then
       return 1
     fi
@@ -861,7 +869,7 @@ _latest_release_tag() {
       return "$_shdeps_tx_signal"
     fi
   else
-    effective=$(curl -fsSL -A shdeps -o /dev/null -w '%{url_effective}' \
+    effective=$(curl "${_SHDEPS_CURL_STALL_ARGS[@]}" -fsSL -A shdeps -o /dev/null -w '%{url_effective}' \
       "https://github.com/$repo/releases/latest") || return 1
   fi
   case "$effective" in
