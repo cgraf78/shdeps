@@ -290,7 +290,10 @@ fn open_terminals(_pid: u32) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::{Child, Command, Stdio};
+    use crate::cancellation::{Isolation, OwnedChild, spawn_owned};
+    use std::io::{PipeWriter, Write as _};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
 
     const GIT: u32 = 10;
     const SSH: u32 = 11;
@@ -404,14 +407,15 @@ mod tests {
         assert_eq!(watch.still, 0);
     }
 
-    /// A child that is ended with the test.
-    struct Running(Child);
-
-    impl Drop for Running {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+    /// Start shell code that reads what is written to the returned pipe. Started
+    /// in another way, it would be a stranger to the tests beside this one, which
+    /// look at all children of the process. It is ended with the test.
+    fn start(code: &str, argument: &Path) -> (OwnedChild, PipeWriter) {
+        let (input, writer) = std::io::pipe().expect("pipe");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", code]).arg(argument).stdin(input);
+        let child = spawn_owned(&mut command, Isolation::DetachedSession, true).expect("sh");
+        (child, writer)
     }
 
     fn wait_for(what: &str, mut found: impl FnMut() -> bool) {
@@ -425,22 +429,12 @@ mod tests {
     #[test]
     fn the_kernel_tells_what_a_process_has_done() {
         let scope = crate::test_support::temp_dir("stillness-work");
-        let mut writer = Running(
-            Command::new("/bin/sh")
-                .args([
-                    "-c",
-                    "while read -r _; do i=0; while [ $i -lt 20000 ]; do i=$((i+1)); echo 123456789; done >\"$0\"; done",
-                ])
-                .arg(scope.join("file"))
-                .stdin(Stdio::piped())
-                .spawn()
-                .expect("sh"),
-        );
-        let pid = writer.0.id();
+        let code = "while read -r _; do i=0; while [ $i -lt 20000 ]; do i=$((i+1)); echo 123456789; done >\"$0\"; done";
+        let (command, mut input) = start(code, &scope.join("file"));
+        let pid = command.leader();
         wait_for("the process", || work_of(pid, true).is_some());
         let before = work_of(pid, true).expect("readable");
-        let input = writer.0.stdin.as_mut().expect("stdin");
-        std::io::Write::write_all(input, b"go\n").expect("start it");
+        input.write_all(b"go\n").expect("start it");
         wait_for("its bytes and its time", || {
             let now = work_of(pid, true).expect("readable");
             now.bytes >= before.bytes + 100_000 && now.cpu > before.cpu
@@ -456,14 +450,8 @@ mod tests {
         // As `git fetch` starts `git-remote-https`, and that one more. All end
         // with their input.
         let script = "sh -c 'sh -c \"read -r _; true\"; true'; true";
-        let command = Running(
-            Command::new("/bin/sh")
-                .args(["-c", script])
-                .stdin(Stdio::piped())
-                .spawn()
-                .expect("sh"),
-        );
-        let leader = command.0.id();
+        let (command, _input) = start(script, Path::new("sh"));
+        let leader = command.leader();
         wait_for("all three", || {
             command_processes(leader).is_some_and(|found| found.len() == 3)
         });

@@ -1756,6 +1756,17 @@ printf %s "$pid"; exit 1"#;
         !matches!(state, None | Some(b'Z' | b'X'))
     }
 
+    /// The signal that ends a helper has been sent when the command returns, but
+    /// on a busy machine it can take a moment.
+    #[cfg(unix)]
+    fn assert_ended(pid_file: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while runs(pid_file) {
+            assert!(Instant::now() < deadline, "the connection still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// The letter that `ps` shows, which not every Linux has installed.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn state_of(pid: &str) -> Option<u8> {
@@ -1778,7 +1789,7 @@ printf %s "$pid"; exit 1"#;
         let (dir, output, took) = fetch_through("transfer-still", "exec sleep 300");
         assert!(output.timed_out && !output.success, "{output:?}");
         assert!(took >= Duration::from_secs(2));
-        assert!(!runs(&dir.join("pid")), "the connection still runs");
+        assert_ended(&dir.join("pid"));
     }
 
     #[test]
@@ -1790,7 +1801,7 @@ printf %s "$pid"; exit 1"#;
         );
         assert!(output.timed_out, "{output:?}");
         assert!(took < Duration::from_secs(30), "waited for {took:?}");
-        assert!(!runs(&dir.join("pid")), "the connection still runs");
+        assert_ended(&dir.join("pid"));
     }
 
     #[test]
@@ -1906,7 +1917,7 @@ printf %s "$pid"; exit 1"#;
         unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
         let _ = other.stop(libc::SIGKILL);
         assert!(output.timed_out, "{output:?}");
-        assert!(!runs(&dir.join("pid")), "the connection still runs");
+        assert_ended(&dir.join("pid"));
         assert!(survived, "the shared connection was stopped too");
         assert!(went_on, "the other command was stopped");
     }
@@ -1931,7 +1942,7 @@ printf %s "$pid"; exit 1"#;
              exec sleep 300",
         );
         assert!(output.timed_out, "{output:?}");
-        assert!(!runs(&dir.join("pid")), "the connection still runs");
+        assert_ended(&dir.join("pid"));
         let shared = dir.join("shared");
         let survived = runs(&shared);
         let pid = std::fs::read_to_string(&shared).unwrap().parse().unwrap();

@@ -382,6 +382,9 @@ fn source_checkout_within(dir: &Path, runner: &impl Runner, patience: Duration) 
     })
 }
 
+/// What Git writes into the log of a checkout for the merge of a pull.
+const PULL_ACTION: &str = "GIT_REFLOG_ACTION=pull --ff-only --quiet";
+
 /// `git pull --ff-only --quiet` in two halves: a download, which is ended when
 /// it stands still for `patience`, and a merge, which never is. A merge that is
 /// ended can leave files deleted, and a dirty checkout is not updated any more.
@@ -416,7 +419,14 @@ fn pull(dir: &Path, runner: &impl Runner, patience: Duration) -> Result<Outcome>
     }
 
     cancellation::check()?;
-    let merged = git(&["merge", "--ff-only", "--quiet", &tip])?;
+    // Under the name that `git pull` gives it: by that, Git's log of the
+    // checkout tells later that these commits came from upstream.
+    let merge = ["merge", "--ff-only", "--quiet", &tip];
+    let merged = runner.run(
+        "env",
+        &[&[PULL_ACTION, "git", "-C", &target], &merge[..]].concat(),
+        None,
+    )?;
     Ok(if merged.success {
         Outcome::Pulled
     } else {
@@ -870,9 +880,9 @@ mod tests {
     use tar::{Builder, Header};
 
     use super::{
-        ArchiveDecision, Outcome, ReleaseArchiveFailure, ReleaseArchiveOutcome, ReleaseDecision,
-        Target, artifact_platform_from_pair, fetched_tip, release_archive, select_archive,
-        select_release, source_checkout, source_checkout_within, target,
+        ArchiveDecision, Outcome, PULL_ACTION, ReleaseArchiveFailure, ReleaseArchiveOutcome,
+        ReleaseDecision, Target, artifact_platform_from_pair, fetched_tip, release_archive,
+        select_archive, select_release, source_checkout, source_checkout_within, target,
     };
     use crate::checksum;
     use crate::github::{Asset, Release};
@@ -892,6 +902,8 @@ mod tests {
         /// What the security software says about every program.
         verdict: Option<Verdict>,
         launches: std::sync::Mutex<Vec<(PathBuf, Vec<String>)>>,
+        /// What may be ended when it stands still.
+        transfers: std::sync::Mutex<Vec<String>>,
     }
 
     impl FakeRunner {
@@ -906,8 +918,17 @@ mod tests {
             let target = dir.display().to_string();
             self.with_output("git", ["-C", &target, "fetch", "--quiet"], true, "")
                 .with_output(
-                    "git",
-                    ["-C", &target, "merge", "--ff-only", "--quiet", "cafe"],
+                    "env",
+                    [
+                        PULL_ACTION,
+                        "git",
+                        "-C",
+                        &target,
+                        "merge",
+                        "--ff-only",
+                        "--quiet",
+                        "cafe",
+                    ],
                     true,
                     "",
                 )
@@ -954,6 +975,11 @@ mod tests {
                 ))
                 .cloned()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing fake command"))
+        }
+
+        fn run_transfer(&self, args: &[&str], _patience: Duration) -> io::Result<Output> {
+            self.transfers.lock().unwrap().push(args[2].to_owned());
+            self.run("git", args, None)
         }
 
         fn verdict(&self, _program: &Path) -> Verdict {
@@ -1047,6 +1073,8 @@ mod tests {
 
         assert_eq!(summary.outcome, Outcome::Pulled);
         assert!(summary.relink_extras);
+        // A merge that is ended can leave files deleted.
+        assert_eq!(*runner.transfers.lock().unwrap(), ["fetch"]);
     }
 
     #[test]
@@ -1264,6 +1292,11 @@ mod tests {
             assert_eq!(pulled.outcome, Outcome::Pulled, "{options:?}");
             assert!(pulled.checked());
             assert_eq!(file(), "two");
+            let log = fs::read_to_string(work.join(".git/logs/HEAD")).unwrap();
+            assert!(
+                log.ends_with("\tpull --ff-only --quiet: Fast-forward\n"),
+                "{log}"
+            );
         }
     }
 
